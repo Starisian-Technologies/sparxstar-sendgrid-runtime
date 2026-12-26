@@ -8,6 +8,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 # CI cost rules: one run per PR or ref; cancel superseded runs on pull
 # requests only, never on main.
 concurrency:
