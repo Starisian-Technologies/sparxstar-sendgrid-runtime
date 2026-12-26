@@ -65,25 +65,26 @@ final class MailLog {
 	}
 
 	/**
-	 * Keyed hash of an address. The key lives in wp-config.php, not the database.
+	 * Keyed hash of an address, or null when wp-config.php has no usable keys.
 	 *
 	 * @param string $email Address.
 	 */
-	public static function hash( string $email ): string {
-		return hash_hmac( 'sha256', self::normalise( $email ), 'sparx-sendgrid-log|' . wp_salt( 'auth' ) );
+	public static function hash( string $email ): ?string {
+		$key = Secrets::log();
+		return null === $key ? null : hash_hmac( 'sha256', self::normalise( $email ), $key );
 	}
 
 	/**
-	 * Masked address, for example j***@example.com.
+	 * Masked address, for example j***@example.com. Text that is not a valid
+	 * address could be anything, so none of it is kept.
 	 *
 	 * @param string $email Address.
 	 */
 	public static function mask( string $email ): string {
-		$at = strrpos( $email, '@' );
-		if ( false === $at || 0 === $at ) {
+		if ( ! is_email( $email ) ) {
 			return '***';
 		}
-		return mb_substr( mb_scrub( mb_substr( $email, 0, 1 ) . '***' . substr( $email, $at ) ), 0, 190 );
+		return substr( substr( $email, 0, 1 ) . '***' . strrchr( $email, '@' ), 0, 190 );
 	}
 
 	/**
@@ -110,6 +111,10 @@ final class MailLog {
 		$now     = self::now();
 		$blog_id = get_current_blog_id();
 		$network = Schema::network_of( $blog_id );
+		if ( null === Secrets::log() ) {
+			// Keep the entry, but nobody can search for it by address.
+			Diagnostics::record( 'error', 'keys_unusable', 'log_not_searchable', $message_id );
+		}
 		foreach ( array_chunk( $emails, 100 ) as $chunk ) {
 			$values = [];
 			foreach ( $chunk as $email ) {
@@ -118,7 +123,7 @@ final class MailLog {
 					$message_id,
 					$network,
 					$blog_id,
-					self::hash( $email ),
+					self::hash( $email ) ?? bin2hex( random_bytes( 32 ) ),
 					self::mask( $email ),
 					$type,
 					self::mask( $sender ),
@@ -154,15 +159,24 @@ final class MailLog {
 	 * @param int        $attempts   Attempts made so far.
 	 * @param SendResult $result     Result of the attempt.
 	 * @param string     $note       Extra explanation for an accepted message.
+	 * @param string     $claim      Claim token. When given, nothing is written unless the queue still holds it.
 	 */
-	public function finish( string $message_id, string $status, int $attempts, SendResult $result, string $note = '' ): void {
+	public function finish(
+		string $message_id,
+		string $status,
+		int $attempts,
+		SendResult $result,
+		string $note = '',
+		string $claim = ''
+	): void {
 		global $wpdb;
 		$this->write(
 			$wpdb->prepare(
 				'UPDATE %i
 					SET status = %s, attempts = %d, http_code = %d, error_code = %s, detail = %s, sendgrid_id = %s, updated_at = %s
 					WHERE message_id = %s
-					AND status IN (%s, %s)',
+					AND status IN (%s, %s)
+					AND (%s = \'\' OR EXISTS (SELECT 1 FROM %i q WHERE q.message_id = %s AND q.claim_token = %s))',
 				Schema::log_table(),
 				$status,
 				$attempts,
@@ -173,7 +187,11 @@ final class MailLog {
 				self::now(),
 				$message_id,
 				self::SENDING,
-				self::RETRYING
+				self::RETRYING,
+				$claim,
+				Schema::queue_table(),
+				$message_id,
+				$claim
 			)
 		);
 	}
@@ -193,6 +211,11 @@ final class MailLog {
 	 */
 	public function apply_event( string $message_id, string $email, string $status, string $detail ): bool {
 		global $wpdb;
+		$hash = self::hash( $email );
+		if ( null === $hash ) {
+			Diagnostics::record( 'error', 'keys_unusable', 'report_not_matched', $message_id );
+			return false;
+		}
 		$final = [ self::BOUNCED, self::DROPPED ];
 		$keep  = match ( $status ) {
 			self::DELAYED   => [ ...$final, self::DELIVERED, self::DELAYED ],
@@ -211,7 +234,7 @@ final class MailLog {
 				$detail,
 				self::now(),
 				$message_id,
-				self::hash( $email ),
+				$hash,
 				...$keep
 			)
 		);
@@ -221,18 +244,41 @@ final class MailLog {
 	 * Note that SendGrid tracked an account message.
 	 *
 	 * @param string $message_id Message ID.
-	 * @return bool True the first time only, and only for account mail.
+	 * @return bool|null True the first time and only for account mail, null when the database failed.
 	 */
-	public function mark_tracked( string $message_id ): bool {
+	public function mark_tracked( string $message_id ): ?bool {
 		global $wpdb;
+		$previous = $wpdb->suppress_errors( true );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-		return 0 < (int) $wpdb->query(
+		$done = $wpdb->query(
 			$wpdb->prepare(
 				'UPDATE %i SET tracked_at = %s WHERE message_id = %s AND mail_type = %s AND tracked_at IS NULL',
 				Schema::log_table(),
 				self::now(),
 				$message_id,
 				MailType::ACCOUNT
+			)
+		);
+		$wpdb->suppress_errors( $previous );
+		if ( false === $done ) {
+			Diagnostics::record( 'error', 'log_write_failed', 'database_error', $message_id );
+			return null;
+		}
+		return 0 < $done;
+	}
+
+	/**
+	 * Whether SendGrid tracked account mail of this network in the last 7 days.
+	 */
+	public function recently_tracked(): bool {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return null !== $wpdb->get_var(
+			$wpdb->prepare(
+				'SELECT id FROM %i WHERE network_id = %d AND tracked_at >= %s LIMIT 1',
+				Schema::log_table(),
+				get_current_network_id(),
+				gmdate( 'Y-m-d H:i:s', time() - WEEK_IN_SECONDS )
 			)
 		);
 	}
@@ -285,8 +331,12 @@ final class MailLog {
 		$where  = [ 'network_id = %d' ];
 		$values = [ Schema::log_table(), get_current_network_id() ];
 		if ( '' !== ( $filters['email'] ?? '' ) ) {
+			$hash = self::hash( $filters['email'] );
+			if ( null === $hash ) {
+				return [];
+			}
 			$where[]  = 'recipient_hash = %s';
-			$values[] = self::hash( $filters['email'] );
+			$values[] = $hash;
 		}
 		if ( '' !== ( $filters['status'] ?? '' ) ) {
 			$where[]  = 'status = %s';

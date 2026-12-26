@@ -44,7 +44,6 @@ final class EventWebhook {
 	public const REST_NAMESPACE = 'sparxstar-sendgrid/v1';
 	public const ROUTE          = '/events';
 	public const LAST_EVENT     = 'sparx_sendgrid_last_event';
-	public const TRACKED        = 'sparx_sendgrid_account_mail_tracked';
 	private const MAX_BYTES     = 5 * 1024 * 1024;
 
 	/**
@@ -184,10 +183,13 @@ final class EventWebhook {
 			};
 			if ( null !== $status ) {
 				$ok = $this->log->apply_event( $id, $email, $status, self::explain( $status, $event ) ) && $ok;
-			} elseif ( in_array( $name, [ 'click', 'open' ], true ) && $this->log->mark_tracked( $id ) ) {
-				// SendGrid tracked a message that asked not to be tracked.
-				update_network_option( $network, self::TRACKED, time() );
-				Diagnostics::record( 'error', 'account_mail_tracked', 'tracking_not_disabled', $id );
+			} elseif ( in_array( $name, [ 'click', 'open' ], true ) ) {
+				$marked = $this->log->mark_tracked( $id );
+				$ok     = null !== $marked && $ok;
+				if ( true === $marked ) {
+					// SendGrid tracked a message that asked not to be tracked.
+					Diagnostics::record( 'error', 'account_mail_tracked', 'tracking_not_disabled', $id );
+				}
 			}
 		}
 		foreach ( $last as $network => $time ) {

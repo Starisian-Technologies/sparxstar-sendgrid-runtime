@@ -25,7 +25,7 @@ To send the network's email, retry temporary failures, and let a network adminis
 
 ## Storage location
 
-The WordPress database of the network. The hash and encryption keys come from `wp-config.php` and are not in the database.
+The WordPress database of the network. The hash and encryption keys come from `wp-config.php` and are not in the database. If they are not set properly there, nothing is queued and log entries hold a random value instead of a hash.
 
 ## Recipients
 

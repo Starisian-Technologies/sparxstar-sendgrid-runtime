@@ -119,6 +119,12 @@ final class AdminPage {
 				'sparxstar-sendgrid-runtime'
 			);
 		}
+		if ( null === Secrets::log() || null === Secrets::queue() ) {
+			$messages[] = __(
+				'The WordPress keys and salts in wp-config.php are missing, too simple or repeated. Until they are replaced, failed emails may not be retried and the log may not be searchable by address.',
+				'sparxstar-sendgrid-runtime'
+			);
+		}
 		$failures = $this->log->recent_failures();
 		if ( 0 < $failures ) {
 			$messages[] = sprintf(
@@ -133,7 +139,7 @@ final class AdminPage {
 				'sparxstar-sendgrid-runtime'
 			);
 		}
-		if ( (int) get_site_option( EventWebhook::TRACKED ) > time() - WEEK_IN_SECONDS ) {
+		if ( $this->log->recently_tracked() ) {
 			$messages[] = __(
 				'SendGrid tracked opens or clicks on an account email in the last 7 days. Turn off Click Tracking and Open Tracking in SendGrid under Settings > Tracking.',
 				'sparxstar-sendgrid-runtime'
@@ -187,10 +193,11 @@ final class AdminPage {
 		$sent = self::send_test( $email );
 		restore_current_blog();
 		$row    = $this->log->find( [ 'email' => $email ], 1 )[0] ?? null;
-		$status = null === $row ? __(
-			'The result was not logged. Check the PHP error log.',
-			'sparxstar-sendgrid-runtime'
-		) : self::label( $row->status ) . '. ' . $row->detail;
+		$status = null !== $row ? self::label( $row->status ) . '. ' . $row->detail : (
+			$sent
+				? __( 'Accepted, but the result could not be found in the log.', 'sparxstar-sendgrid-runtime' )
+				: __( 'Not sent, and the result could not be found in the log. Check the PHP error log.', 'sparxstar-sendgrid-runtime' )
+		);
 		wp_admin_notice(
 			esc_html( __( 'Test email:', 'sparxstar-sendgrid-runtime' ) . ' ' . $status ),
 			[ 'type' => $sent ? 'success' : 'error' ]

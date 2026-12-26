@@ -6,6 +6,7 @@ For WordPress multisite on a DigitalOcean Droplet. Deploy only a release the own
 
 - WordPress 6.8 or later, multisite.
 - PHP 8.3 or later with `curl`, `json`, `mbstring`, `openssl` and `sodium`. PHP 8.3 security support ends on 31 December 2027 ([PHP supported versions](https://www.php.net/supported-versions.php)).
+- Proper [keys and salts](#wordpress-keys) in `wp-config.php`.
 - Outbound HTTPS (port 443) to `api.sendgrid.com`. SMTP is not used; DigitalOcean [blocks SMTP ports](https://docs.digitalocean.com/support/why-is-smtp-blocked/) on Droplets by default.
 
 ## 1. Prepare SendGrid
@@ -66,4 +67,8 @@ Remove `sparxstar-sendgrid-runtime-loader.php` to stop the runtime, or restore t
 
 ## WordPress keys
 
-Changing `AUTH_KEY` or `AUTH_SALT` makes older log entries unsearchable by address. Changing `SECURE_AUTH_KEY` or `SECURE_AUTH_SALT` makes waiting retries unreadable; they are marked Failed.
+The log and the retry queue use four values from `wp-config.php`: `AUTH_KEY` and `AUTH_SALT` for searching by address, `SECURE_AUTH_KEY` and `SECURE_AUTH_SALT` for encrypting messages that wait for a retry. Each must be at least 32 characters, random, and different from the other keys. [WordPress can generate them](https://api.wordpress.org/secret-key/1.1/salt/).
+
+WordPress normally replaces missing or placeholder keys with ones stored in the database. The runtime does not use those, because they would sit next to the data they protect. Without proper keys, email is still sent and logged, but it cannot be retried, searched by address or matched to delivery reports. Network Admin shows a warning.
+
+Changing `AUTH_KEY` or `AUTH_SALT` makes older log entries unsearchable by address, and delivery reports for them no longer match. Changing `SECURE_AUTH_KEY` or `SECURE_AUTH_SALT` makes waiting retries unreadable; they are marked Failed. Before changing them, check that no email has the status "Will retry".

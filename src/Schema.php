@@ -96,6 +96,7 @@ final class Schema {
 			KEY recipient_hash (recipient_hash,created_at),
 			KEY blog_created (blog_id,created_at),
 			KEY network_created (network_id,created_at),
+			KEY network_tracked (network_id,tracked_at),
 			KEY status_created (network_id,status,created_at),
 			KEY created_at (created_at)
 			) {$collate}";
@@ -108,6 +109,7 @@ final class Schema {
 			attempts smallint(5) unsigned NOT NULL,
 			next_attempt_at datetime NOT NULL,
 			locked_at datetime DEFAULT NULL,
+			claim_token char(36) DEFAULT NULL,
 			created_at datetime NOT NULL,
 			PRIMARY KEY (id),
 			UNIQUE KEY message_id (message_id),

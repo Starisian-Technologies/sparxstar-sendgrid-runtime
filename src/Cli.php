@@ -53,7 +53,12 @@ final class Cli {
 		if ( ! is_email( $args[0] ?? '' ) ) {
 			\WP_CLI::error( 'Enter a valid email address.' );
 		}
-		AdminPage::send_test( $args[0] );
+		$sent = AdminPage::send_test( $args[0] );
+		if ( null === Secrets::log() ) {
+			$line = 'The log cannot be searched by address until the keys and salts in wp-config.php are replaced.';
+			$sent ? \WP_CLI::success( 'The email was accepted. ' . $line ) : \WP_CLI::error( 'The email was not sent. ' . $line );
+			return;
+		}
 		$rows = $this->log->find( [ 'email' => $args[0] ], 1 );
 		if ( [] === $rows ) {
 			\WP_CLI::error( 'The result was not logged. Check the PHP error log.' );
@@ -89,6 +94,9 @@ final class Cli {
 	 * @param array<string, string> $assoc Options.
 	 */
 	public function log( array $args, array $assoc ): void { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter
+		if ( '' !== ( $assoc['email'] ?? '' ) && null === Secrets::log() ) {
+			\WP_CLI::error( 'The log cannot be searched by address until the keys and salts in wp-config.php are replaced.' );
+		}
 		$rows = $this->log->find(
 			[
 				'email'  => $assoc['email'] ?? '',

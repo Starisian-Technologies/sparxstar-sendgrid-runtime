@@ -45,7 +45,7 @@ Entries are kept for 30 days. The log shows masked addresses (`j***@example.com`
 
 There are up to five attempts, about 1, 5, 15 and 60 minutes apart. While a message waits, its full content is stored encrypted, then deleted once it is sent or given up on. `wp_mail()` returns `true` when a retry is scheduled.
 
-A retry runs in the context of the subsite that sent the message. If that site has been deleted, archived or marked as spam, the message is marked Failed instead.
+A retry runs in the context of the subsite that sent the message. If that site has been deleted, archived, marked as spam or moved to another network, the message is marked Failed instead.
 
 ## Several networks
 
@@ -80,6 +80,8 @@ SendGrid's documentation does not say whether these settings override the ones i
 | `wp_mail_succeeded`, `wp_mail_failed` | Core actions, fired as WordPress does |
 
 Add filters from a must-use or network-active plugin. Retries do not load plugins that are active on one subsite only.
+
+If a configuration filter throws, the email fails with `configuration_error`. If any other callback throws, that is recorded and the email is not affected.
 
 `wp_mail_from`, `wp_mail_from_name` and `phpmailer_init` have no effect. Messages with a `multipart/*` content type fail with `content_type_unsupported`.
 

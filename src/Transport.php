@@ -37,30 +37,34 @@ final class Transport {
 	 * @param string $json Request body from MessageBuilder::build().
 	 */
 	public static function send( string $json ): SendResult {
-		$key = Settings::api_key();
-		if ( '' === $key ) {
-			return new SendResult( false, error_code: 'api_key_missing', detail: 'SPARXSTAR_SENDGRID_API_KEY is not set.' );
-		}
-		if ( ! class_exists( \SendGrid::class ) ) {
-			return new SendResult( false, error_code: 'sdk_missing', detail: 'The SendGrid SDK is not installed.' );
-		}
+		try {
+			$key = Settings::api_key();
+			if ( '' === $key ) {
+				return new SendResult( false, error_code: 'api_key_missing', detail: 'SPARXSTAR_SENDGRID_API_KEY is not set.' );
+			}
+			if ( ! class_exists( \SendGrid::class ) ) {
+				return new SendResult( false, error_code: 'sdk_missing', detail: 'The SendGrid SDK is not installed.' );
+			}
 
-		$options = [
-			'curl' => [
-				CURLOPT_CONNECTTIMEOUT => 5,
-				CURLOPT_TIMEOUT        => 20,
-			],
-		];
-		if ( class_exists( \Composer\CaBundle\CaBundle::class ) ) {
-			$ca = \Composer\CaBundle\CaBundle::getSystemCaRootBundlePath();
-			$options['curl'][ is_dir( $ca ) ? CURLOPT_CAPATH : CURLOPT_CAINFO ] = $ca;
+			$options = [
+				'curl' => [
+					CURLOPT_CONNECTTIMEOUT => 5,
+					CURLOPT_TIMEOUT        => 20,
+				],
+			];
+			if ( class_exists( \Composer\CaBundle\CaBundle::class ) ) {
+				$ca = \Composer\CaBundle\CaBundle::getSystemCaRootBundlePath();
+				$options['curl'][ is_dir( $ca ) ? CURLOPT_CAPATH : CURLOPT_CAINFO ] = $ca;
+			}
+			/**
+			 * Filters the SendGrid SDK client options, for example the regional "host".
+			 *
+			 * @param array<string, mixed> $options Options of the \SendGrid constructor.
+			 */
+			$options = (array) apply_filters( 'sparxstar_sendgrid/client_options', $options );
+		} catch ( \Throwable ) {
+			return new SendResult( false, error_code: 'configuration_error', detail: 'A filter or setting for SendGrid failed. Nothing was sent.' );
 		}
-		/**
-		 * Filters the SendGrid SDK client options, for example the regional "host".
-		 *
-		 * @param array<string, mixed> $options Options of the \SendGrid constructor.
-		 */
-		$options = (array) apply_filters( 'sparxstar_sendgrid/client_options', $options );
 
 		try {
 			$body     = json_decode( $json, true, 512, JSON_THROW_ON_ERROR );

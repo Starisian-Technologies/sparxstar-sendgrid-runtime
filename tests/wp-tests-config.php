@@ -38,5 +38,12 @@ define( 'WP_TESTS_EMAIL', 'admin@example.org' );
 define( 'WP_TESTS_TITLE', 'Test Network' );
 define( 'WP_PHP_BINARY', PHP_BINARY );
 define( 'WP_DEBUG', true );
+foreach ( [ 'AUTH', 'SECURE_AUTH', 'LOGGED_IN', 'NONCE' ] as $sparx_name ) {
+	// Fixed values for tests only.
+	// phpcs:disable WordPress.PHP.DiscouragedPHPFunctions
+	define( $sparx_name . '_KEY', base64_encode( hash( 'sha384', $sparx_name . 'key', true ) ) );
+	define( $sparx_name . '_SALT', base64_encode( hash( 'sha384', $sparx_name . 'salt', true ) ) );
+	// phpcs:enable WordPress.PHP.DiscouragedPHPFunctions
+}
 // phpcs:ignore WordPress.WP.GlobalVariablesOverride, VariableAnalysis.CodeAnalysis.VariableAnalysis
 $table_prefix = 'wptests_';

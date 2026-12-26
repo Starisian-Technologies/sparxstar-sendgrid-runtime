@@ -131,13 +131,17 @@ final class MailType {
 			}
 		}
 
-		/**
-		 * Filters the mail type: account, transactional or marketing.
-		 *
-		 * @param string               $type Detected type.
-		 * @param array<string, mixed> $atts Arguments of wp_mail().
-		 */
-		$type = apply_filters( 'sparxstar_sendgrid/mail_type', $type, $atts );
+		try {
+			/**
+			 * Filters the mail type: account, transactional or marketing.
+			 *
+			 * @param string               $type Detected type.
+			 * @param array<string, mixed> $atts Arguments of wp_mail().
+			 */
+			$type = apply_filters( 'sparxstar_sendgrid/mail_type', $type, $atts );
+		} catch ( \Throwable ) {
+			Diagnostics::record( 'error', 'hook_failed', 'mail_type_exception' ); // The detected type still applies.
+		}
 
 		return in_array( $type, [ self::ACCOUNT, self::MARKETING ], true ) ? $type : self::TRANSACTIONAL;
 	}
