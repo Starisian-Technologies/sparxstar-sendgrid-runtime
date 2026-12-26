@@ -199,7 +199,7 @@ final class MailLog {
 		// Final results are not undone by late events. A bounce can follow a delivery.
 		$keep = match ( $status ) {
 			self::DELAYED   => [ self::DELIVERED, self::BOUNCED, self::DROPPED ],
-			self::DELIVERED => [ self::BOUNCED, self::DROPPED, self::DROPPED ],
+			self::DELIVERED => [ self::BOUNCED, self::DROPPED, self::DELIVERED ],
 			default         => [ '', '', '' ],
 		};
 		return $this->write(
