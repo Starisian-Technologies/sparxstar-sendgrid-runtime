@@ -1,13 +1,10 @@
 parameters:
-    level: 5
-    ignoreErrors:
-        - '#Call to static method [a-zA-Z0-9_]+\(\) on an unknown class WP_CLI.#'
-        - '#Function wp_doing_it_wrong not found.#'
+    level: 6
     paths:
-        - .
-    excludePaths:
-        - vendor/
-    scanFiles:
-        # If you are in a standalone folder and WP is not installed in the root,
-        # you might need to exclude missing constants or stub them.
-        # usually the extension handles most of this.
+        - SparxstarSendGridRuntime.php
+        - sparxstar-sendgrid-runtime-loader.php
+        - src
+    treatPhpDocTypesAsCertain: false
+    ignoreErrors:
+        # WP-CLI is only present on the command line.
+        - '#(Call to static method [a-z_]+\(\) on an unknown class WP_CLI|Function WP_CLI\\Utils\\format_items not found)#'
