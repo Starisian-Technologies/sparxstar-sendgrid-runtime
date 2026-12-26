@@ -61,12 +61,15 @@ final class RetryQueue {
 	 * @param int    $blog_id    Subsite that sent it.
 	 * @param string $json       Request body.
 	 * @param int    $min_delay  Minimum wait in seconds.
-	 * @return bool False when it could not be stored.
+	 * @return bool False when it could not be stored or would expire first.
 	 */
 	public function push( string $message_id, int $blog_id, string $json, int $min_delay ): bool {
 		global $wpdb;
 		if ( strlen( $json ) > self::MAX_PAYLOAD ) {
 			return false;
+		}
+		if ( $min_delay >= self::MAX_AGE ) {
+			return false; // It would expire before it may be sent.
 		}
 		$key = Secrets::queue();
 		if ( null === $key ) {
@@ -110,7 +113,7 @@ final class RetryQueue {
 	 * @param string $claim      Claim token.
 	 * @param int    $attempts   Attempts made, including the one that just failed.
 	 * @param int    $min_delay  Minimum wait in seconds.
-	 * @return bool False when no attempts are left or the claim was lost.
+	 * @return bool False when no attempts are left, the message would expire first, or the claim was lost.
 	 */
 	public function reschedule( string $message_id, string $claim, int $attempts, int $min_delay ): bool {
 		global $wpdb;
@@ -118,16 +121,18 @@ final class RetryQueue {
 		if ( null === $delay ) {
 			return false;
 		}
+		$next = time() + max( $delay, $min_delay );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$done = $wpdb->query(
 			$wpdb->prepare(
 				'UPDATE %i SET attempts = %d, next_attempt_at = %s, locked_at = NULL, claim_token = NULL
-					WHERE message_id = %s AND claim_token = %s',
+					WHERE message_id = %s AND claim_token = %s AND created_at > %s',
 				Schema::queue_table(),
 				$attempts,
-				gmdate( 'Y-m-d H:i:s', time() + max( $delay, $min_delay ) ),
+				gmdate( 'Y-m-d H:i:s', $next ),
 				$message_id,
-				$claim
+				$claim,
+				gmdate( 'Y-m-d H:i:s', $next - self::MAX_AGE )
 			)
 		);
 		if ( false === $done ) {
@@ -177,8 +182,8 @@ final class RetryQueue {
 			if ( ! $this->lock( $row ) ) {
 				continue; // Another process took it.
 			}
-			if ( strtotime( $row->created_at . ' UTC' ) < time() - self::MAX_AGE ) {
-				$this->give_up( $row, 'retry_expired', 'The retry was more than 24 hours late and was not sent.' );
+			if ( strtotime( $row->created_at . ' UTC' ) <= time() - self::MAX_AGE ) {
+				$this->give_up( $row, 'retry_expired', 'The retry was 24 hours late or more and was not sent.' );
 				continue;
 			}
 			$json = $this->decrypt( (string) $row->payload );

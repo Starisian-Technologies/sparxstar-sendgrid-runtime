@@ -39,7 +39,7 @@ Entries are kept for 30 days. The log shows masked addresses (`j***@example.com`
 | Problem | Retried? |
 | --- | --- |
 | Could not connect to SendGrid | Yes |
-| HTTP 408, 429, 500, 502, 503, 504 | Yes. After a 429, not before the time SendGrid gives. |
+| HTTP 408, 429, 500, 502, 503, 504 | Yes. After a 429, not before the time SendGrid gives. If that is more than 24 hours after the email was first sent, it is marked Failed. |
 | HTTP 400, 401, 403, 413 | No. The same message would be refused again. |
 | Connection lost after the message was handed over | No. It may have been sent, and a retry could send it twice. |
 
@@ -59,7 +59,7 @@ With more than one network in an installation, each has its own log, retries, wa
 | Transactional: everything else | Off | Respected |
 | Marketing | As set in SendGrid | Respected |
 
-WordPress's own account emails are recognised automatically. Other code sets the type with a header:
+WordPress's own account emails are recognised automatically, by their recipient and activation link or text. Other mail sent at the same moment is not affected. Other code sets the type with a header:
 
 ```php
 wp_mail( $to, $subject, $message, [ 'X-Sparxstar-Mail-Type: marketing' ] );

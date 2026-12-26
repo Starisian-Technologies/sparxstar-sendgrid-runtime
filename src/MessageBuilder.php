@@ -75,7 +75,7 @@ final class MessageBuilder {
 			if ( ! is_string( $line ) ) {
 				continue;
 			}
-			if ( is_string( $key ) && ! str_contains( $line, ':' ) ) {
+			if ( is_string( $key ) && ! self::is_complete( $key, $line ) ) {
 				$line = $key . ': ' . $line;
 			}
 			if ( str_contains( $line, ':' ) ) {
@@ -84,6 +84,24 @@ final class MessageBuilder {
 			}
 		}
 		return $pairs;
+	}
+
+	/**
+	 * Whether a line stored under a text key already includes its header name.
+	 *
+	 * Core ignores the keys, so plugins also use [ 'From' => 'From: a@example.com' ]
+	 * and [ 'any label' => 'Cc: a@example.com' ].
+	 *
+	 * @param string $key  Array key.
+	 * @param string $line Header line, or only the value.
+	 */
+	private static function is_complete( string $key, string $line ): bool {
+		// A name, but not the start of a URL.
+		if ( 1 !== preg_match( '~^\s*([A-Za-z0-9-]+)\s*:(?!//)~', $line, $match ) ) {
+			return false;
+		}
+		return 0 === strcasecmp( $match[1], trim( $key ) )
+			|| 1 !== preg_match( '/^(from|to|cc|bcc|reply-to|subject|content-type|mime-version|(x|list)-[a-z0-9-]+)$/i', trim( $key ) );
 	}
 
 	/**

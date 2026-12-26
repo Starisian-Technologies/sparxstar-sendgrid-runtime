@@ -56,24 +56,35 @@ final class MailType {
 	];
 
 	/**
-	 * Core filters whose value is only the text of the message sent next.
+	 * Core filters whose value is only the text of a message sent later.
+	 *
+	 * Each gives the position of the arguments that identify that message: the
+	 * recipient (an address, a user ID, or an array with 'newemail') and, if
+	 * there is one, the secret in its link (a key, or an array with 'hash').
 	 */
 	private const TEXT_FILTERS = [
-		'new_user_email_content',
-		'new_admin_email_content',
-		'new_network_admin_email_content',
-		'wpmu_signup_user_notification_email',
-		'wpmu_signup_blog_notification_email',
-		'update_welcome_email',
-		'update_welcome_user_email',
+		'new_user_email_content'              => [ 1, 1 ],
+		'new_admin_email_content'             => [ 1, 1 ],
+		'new_network_admin_email_content'     => [ 1, 1 ],
+		'wpmu_signup_user_notification_email' => [ 2, 3 ],
+		'wpmu_signup_blog_notification_email' => [ 5, 6 ],
+		'update_welcome_email'                => [ 2, null ],
+		'update_welcome_user_email'           => [ 1, null ],
 	];
 
 	/**
-	 * Whether the next wp_mail() call is a core account message.
-	 *
-	 * @var bool
+	 * Placeholders that core replaces after these filters.
 	 */
-	private bool $next_is_account = false;
+	private const PLACEHOLDERS = '/SITE_NAME|USERNAME|PASSWORD|LOGINLINK/';
+
+	private const MAX_PENDING = 10;
+
+	/**
+	 * Account messages whose text was filtered but which were not sent yet.
+	 *
+	 * @var array<int, array{to: string, contains: array<int, string>}>
+	 */
+	private array $pending = [];
 
 	/**
 	 * Listen for the core filters that identify account mail.
@@ -82,9 +93,11 @@ final class MailType {
 		foreach ( self::MESSAGE_FILTERS as $hook ) {
 			add_filter( $hook, [ $this, 'mark_message' ], PHP_INT_MAX );
 		}
-		foreach ( self::TEXT_FILTERS as $hook ) {
-			add_filter( $hook, [ $this, 'mark_next' ], PHP_INT_MAX );
+		foreach ( self::TEXT_FILTERS as $hook => $positions ) {
+			add_filter( $hook, fn( mixed ...$args ): mixed => $this->expect( $positions, $args ), PHP_INT_MAX, 8 );
 		}
+		// First, before a template changes the text.
+		add_filter( 'wp_mail', [ $this, 'mark_expected' ], PHP_INT_MIN );
 	}
 
 	/**
@@ -107,13 +120,56 @@ final class MailType {
 	}
 
 	/**
-	 * Remember that the next message is an account message.
+	 * Remember how to recognise the account message that this text is for.
 	 *
-	 * @param mixed $text Message text, returned unchanged.
+	 * Other mail can be sent before it, for example from a subject filter.
+	 *
+	 * @param array{0: int, 1: int|null} $positions Entry of TEXT_FILTERS.
+	 * @param array<int, mixed>          $args      Arguments of the filter.
+	 * @return mixed The text, unchanged.
 	 */
-	public function mark_next( mixed $text ): mixed {
-		$this->next_is_account = true;
-		return $text;
+	private function expect( array $positions, array $args ): mixed {
+		$to     = $args[ $positions[0] ] ?? null;
+		$to     = is_array( $to ) ? ( $to['newemail'] ?? null ) : $to;
+		$user   = is_int( $to ) ? get_userdata( $to ) : false;
+		$to     = $user ? $user->user_email : $to;
+		$secret = null === $positions[1] ? null : ( $args[ $positions[1] ] ?? null );
+		$secret = is_array( $secret ) ? ( $secret['hash'] ?? null ) : $secret;
+
+		$contains = null === $positions[1] && is_string( $args[0] )
+			? (array) preg_split( self::PLACEHOLDERS, $args[0] )
+			: [ $secret ];
+		$contains = array_values( array_filter( $contains, static fn( mixed $part ): bool => is_string( $part ) && '' !== trim( $part ) ) );
+
+		if ( is_string( $to ) && [] !== $contains ) {
+			$this->pending[] = [
+				'to'       => MailLog::normalise( $to ),
+				'contains' => $contains,
+			];
+			$this->pending   = array_slice( $this->pending, -self::MAX_PENDING );
+		}
+		return $args[0];
+	}
+
+	/**
+	 * Add the account header to a message that expect() is waiting for.
+	 *
+	 * @param mixed $atts Arguments of wp_mail().
+	 */
+	public function mark_expected( mixed $atts ): mixed {
+		$to   = is_array( $atts ) ? ( $atts['to'] ?? null ) : null;
+		$text = is_array( $atts ) ? ( $atts['message'] ?? null ) : null;
+		if ( ! is_string( $to ) || ! is_string( $text ) ) {
+			return $atts;
+		}
+		foreach ( $this->pending as $i => $expected ) {
+			$missing = array_filter( $expected['contains'], static fn( string $part ): bool => ! str_contains( $text, $part ) );
+			if ( MailLog::normalise( $to ) === $expected['to'] && [] === $missing ) {
+				unset( $this->pending[ $i ] );
+				return $this->mark_message( $atts );
+			}
+		}
+		return $atts;
 	}
 
 	/**
@@ -122,8 +178,7 @@ final class MailType {
 	 * @param array<string, mixed> $atts Arguments of wp_mail().
 	 */
 	public function resolve( array $atts ): string {
-		$type                  = $this->next_is_account ? self::ACCOUNT : self::TRANSACTIONAL;
-		$this->next_is_account = false;
+		$type = self::TRANSACTIONAL;
 
 		foreach ( MessageBuilder::header_lines( $atts['headers'] ?? '' ) as [ $name, $value ] ) {
 			if ( 0 === strcasecmp( $name, self::HEADER ) ) {

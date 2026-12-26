@@ -30,6 +30,7 @@ use Starisian\Sparxstar\SendGrid\AdminPage;
 use Starisian\Sparxstar\SendGrid\EventWebhook;
 use Starisian\Sparxstar\SendGrid\Mailer;
 use Starisian\Sparxstar\SendGrid\MailLog;
+use Starisian\Sparxstar\SendGrid\MessageBuilder;
 use Starisian\Sparxstar\SendGrid\RetryQueue;
 use Starisian\Sparxstar\SendGrid\Schema;
 use Starisian\Sparxstar\SendGrid\Secrets;
@@ -812,5 +813,145 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		$this->assertCount( 3, $this->requests() );
 		$this->assertStringContainsString( 'hook_failed', $this->records );
 		$this->assertNoLeak( 'SECRET-SENTINEL' );
+	}
+
+	/** @return array<int, string> Recipients whose message skips unsubscribes. */
+	private function bypassing(): array {
+		$found = [];
+		foreach ( $this->requests() as $request ) {
+			if ( $request['body']['mail_settings']['bypass_unsubscribe_management']['enable'] ?? false ) {
+				$found[] = $request['body']['personalizations'][0]['to'][0]['email'];
+			}
+		}
+		return $found;
+	}
+
+	/** @return array<string, array<int, string>> */
+	public static function signup_subjects(): array {
+		return [
+			'user' => [ 'wpmu_signup_user_notification_subject' ],
+			'site' => [ 'wpmu_signup_blog_notification_subject' ],
+		];
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'signup_subjects' )]
+	public function test_mail_sent_while_a_signup_message_is_built_is_not_account_mail( string $hook ): void {
+		add_filter(
+            $hook,
+            static function ( string $subject ): string {
+			wp_mail( 'nested@example.com', 'New signup', 'Someone signed up.' );
+			wp_mail( 'new@example.com', 'Newsletter', 'To the same person.' );
+			return $subject;
+            } 
+        );
+		if ( str_contains( $hook, 'blog' ) ) {
+			wpmu_signup_blog_notification( 'new.example.org', '/', 'New', 'newbie', 'new@example.com', 'abc123' );
+		} else {
+			wpmu_signup_user_notification( 'newbie', 'new@example.com', 'abc123' );
+		}
+		wp_mail( 'new@example.com', 'S', 'Ordinary' );
+		$this->assertSame( [ 'new@example.com' ], $this->bypassing() );
+		$requests = $this->requests();
+		$this->assertCount( 4, $requests );
+		$this->assertTrue( $requests[2]['body']['mail_settings']['bypass_unsubscribe_management']['enable'], 'The activation message.' );
+		$this->assertStringContainsString( 'key=abc123', $requests[2]['body']['content'][0]['value'] );
+	}
+
+	public function test_an_account_text_that_is_never_sent_marks_nothing(): void {
+		apply_filters( 'wpmu_signup_user_notification_email', 'Text %s', 'newbie', 'new@example.com', 'abc123', [] );
+		wp_mail( 'new@example.com', 'S', 'Ordinary' );
+		wp_mail( 'other@example.com', 'S', 'key=abc123' );
+		$this->assertSame( [], $this->bypassing() );
+	}
+
+	public function test_all_core_account_messages_are_recognised_even_inside_a_template(): void {
+		add_filter( 'wp_mail', static fn( array $atts ): array => [ 'message' => '<b>' . md5( $atts['message'] ) . '</b>' ] + $atts );
+		foreach ( [ 'update_welcome_subject', 'update_welcome_user_subject' ] as $hook ) {
+			add_filter(
+                $hook,
+                static function ( string $subject ): string {
+				wp_mail( 'nested@example.com', 'S', 'B' );
+				return $subject;
+                } 
+            );
+		}
+		update_site_option( 'welcome_user_email', "Hello USERNAME\nPASSWORD\nLOGINLINK\nSITE_NAME" );
+		$user = self::factory()->user->create( [ 'user_email' => 'member@example.com' ] );
+		wpmu_welcome_user_notification( $user, 'pw' );
+		wpmu_welcome_notification( get_current_blog_id(), $user, 'pw', 'Title' );
+		update_network_option_new_admin_email( '', 'network@example.com' );
+		require_once ABSPATH . 'wp-admin/includes/misc.php';
+		update_option_new_admin_email( '', 'site@example.com' );
+		wp_set_current_user( $user );
+		$_POST['email'] = 'changed@example.com';
+		send_confirmation_on_profile_email( $user );
+		unset( $_POST['email'] );
+		$this->assertSame(
+			[ 'member@example.com', 'member@example.com', 'network@example.com', 'site@example.com', 'changed@example.com' ],
+			$this->bypassing()
+		);
+		$this->assertCount( 7, $this->requests() );
+	}
+
+	public function test_the_whole_rate_limit_wait_is_respected(): void {
+		global $wpdb;
+		$this->respond( [ 'status' => 429, 'reset' => time() + 7200 ], [ 'status' => 429, 'reset' => time() + 7200 ] );
+		$this->assertTrue( wp_mail( 'wait@example.com', 'S', 'B' ) );
+		$wait = fn(): int => strtotime( $wpdb->get_var( 'SELECT next_attempt_at FROM ' . Schema::queue_table() ) . ' UTC' ) - time();
+		$this->assertEqualsWithDelta( 7200, $wait(), 5 );
+		$this->make_due();
+		$this->mailer->process_queue();
+		$this->assertEqualsWithDelta( 7200, $wait(), 5 );
+	}
+
+	public function test_a_rate_limit_wait_beyond_the_queue_lifetime_fails_at_once(): void {
+		global $wpdb;
+		$reset = [ 'status' => 429, 'reset' => time() + 2 * DAY_IN_SECONDS ];
+		$this->respond( $reset, [ 'status' => 503 ], [ 'status' => 429, 'reset' => time() + 7200 ] );
+		$this->assertFalse( wp_mail( 'never@example.com', 'S', 'B' ) );
+		$this->assertSame( [ 'failed', 'rate_limited' ], [ $this->row( 'never@example.com' )->status, $this->row( 'never@example.com' )->error_code ] );
+		$this->assertSame( 0, $this->queued() );
+
+		wp_mail( 'late@example.com', 'S', 'B' );
+		$this->make_due();
+		$wpdb->query( $wpdb->prepare( 'UPDATE ' . Schema::queue_table() . ' SET created_at = %s', gmdate( 'Y-m-d H:i:s', time() - 23 * HOUR_IN_SECONDS ) ) );
+		$this->mailer->process_queue();
+		$this->assertSame( [ 'failed', 'rate_limited' ], [ $this->row( 'late@example.com' )->status, $this->row( 'late@example.com' )->error_code ] );
+		$this->assertSame( 0, $this->queued() );
+		$this->assertCount( 3, $this->requests() );
+	}
+
+	public function test_a_message_exactly_24_hours_old_is_not_sent(): void {
+		global $wpdb;
+		$this->respond( [ 'status' => 503 ] );
+		wp_mail( 'edge@example.com', 'S', 'B' );
+		$this->make_due();
+		$this->on_query(
+            '/SELECT id, message_id, blog_id, payload/',
+            static function ( string $sql ) use ( $wpdb ): string {
+			$wpdb->query( $wpdb->prepare( 'UPDATE ' . Schema::queue_table() . ' SET created_at = %s', gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS ) ) );
+			return $sql;
+            } 
+        );
+		$this->mailer->process_queue();
+		$this->assertSame( 'retry_expired', $this->row( 'edge@example.com' )->error_code );
+		$this->assertCount( 1, $this->requests() );
+	}
+
+	public function test_headers_with_text_keys(): void {
+		$url  = '<https://example.org/unsubscribe?a=1>';
+		$pair = [ [ 'List-Unsubscribe', $url ] ];
+		$this->assertSame( $pair, MessageBuilder::header_lines( [ 'List-Unsubscribe' => $url ] ) );
+		$this->assertSame( $pair, MessageBuilder::header_lines( [ 'List-Unsubscribe: ' . $url ] ) );
+		$this->assertSame( $pair, MessageBuilder::header_lines( [ 'List-Unsubscribe' => 'List-Unsubscribe: ' . $url ] ) );
+		$this->assertSame( [ [ 'X-Link', 'https://example.org' ] ], MessageBuilder::header_lines( [ 'X-Link' => 'https://example.org' ] ) );
+		$this->assertSame( [ [ 'X-Note', 'Cc: a@example.com' ] ], MessageBuilder::header_lines( [ 'X-Note' => 'Cc: a@example.com' ] ) );
+		$this->assertSame( [ [ 'Cc', 'a@example.com' ] ], MessageBuilder::header_lines( [ 'copy' => 'Cc: a@example.com' ] ) );
+		$this->assertSame( [ [ 'From', 'a@example.com' ] ], MessageBuilder::header_lines( [ 'from' => 'From: a@example.com' ] ) );
+
+		wp_mail( 'h@example.com', 'S', 'B', [ 'From' => 'Support: Ops <ops@example.com>', 'List-Unsubscribe' => $url ] );
+		$body = $this->requests()[0]['body'];
+		$this->assertSame( 'ops@example.com', $body['reply_to']['email'] ?? $body['reply_to_list'][0]['email'] ?? null );
+		$this->assertStringContainsString( 'unsubscribe?a=1', stripslashes( json_encode( $body ) ) );
 	}
 }

@@ -120,7 +120,7 @@ final class Transport {
 			$status,
 			$code,
 			$detail,
-			retry_after: min( $wait, HOUR_IN_SECONDS )
+			retry_after: min( $wait, DAY_IN_SECONDS ) // The queue refuses a wait this long.
 		);
 	}
 
