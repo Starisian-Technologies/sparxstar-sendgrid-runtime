@@ -26,6 +26,7 @@ declare(strict_types=1);
 
 namespace Starisian\Sparxstar\SendGrid\Tests;
 
+use Starisian\Sparxstar\SendGrid\AdminPage;
 use Starisian\Sparxstar\SendGrid\EventWebhook;
 use Starisian\Sparxstar\SendGrid\Mailer;
 use Starisian\Sparxstar\SendGrid\MailLog;
@@ -84,6 +85,48 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		return (int) $wpdb->get_var( 'SELECT COUNT(id) FROM ' . Schema::queue_table() );
 	}
 
+	/** @param array<string, mixed> $args */
+	private function site( array $args ): int {
+		$site = self::factory()->blog->create( $args );
+		update_blog_option( $site, 'admin_email', 'owner@' . $args['domain'] );
+		return $site;
+	}
+
+	private function assertNoLeak( string ...$secrets ): void {
+		global $wpdb;
+		$all = json_encode( $wpdb->get_results( 'SELECT l.* FROM ' . Schema::log_table() . ' l' ) ) . $this->records . implode( '', $this->fired );
+		foreach ( $secrets as $secret ) {
+			$this->assertStringNotContainsString( $secret, $all );
+		}
+	}
+
+	/** Rewrite the first query that matches, as if something happened at that moment. */
+	private function on_query( string $pattern, callable $do ): void {
+		$done = false;
+		add_filter(
+			'query',
+			static function ( string $sql ) use ( $pattern, $do, &$done ): string {
+				if ( $done || ! preg_match( $pattern, $sql ) ) {
+					return $sql;
+				}
+				$done = true;
+				return $do( $sql ) ?? $sql;
+			}
+		);
+	}
+
+	/** Load a copy of the loader next to the given runtime file, or none. */
+	private function load( ?string $runtime, string $from = '', string $to = '' ): void {
+		$dir = SPARX_MOCK_DIR . '-loader-' . uniqid();
+		mkdir( $dir . '/sparxstar-sendgrid-runtime', 0777, true );
+		$loader = file_get_contents( dirname( __DIR__ ) . '/sparxstar-sendgrid-runtime-loader.php' );
+		file_put_contents( $dir . '/loader.php', str_replace( $from, $to, $loader ) );
+		if ( null !== $runtime ) {
+			file_put_contents( $dir . '/sparxstar-sendgrid-runtime/SparxstarSendGridRuntime.php', $runtime );
+		}
+		require $dir . '/loader.php';
+	}
+
 	/** @param array<int, array<string, mixed>> $events */
 	private function webhook( array $events, bool $tamper = false, ?string $signature = null ): int {
 		$body = (string) json_encode( $events );
@@ -126,17 +169,20 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		$this->assertNull( $this->row( 'jane@example.com' ) );
 		$dump = (string) json_encode( $wpdb->get_results( 'SELECT l.* FROM ' . Schema::log_table() . ' l' ) );
 		$this->assertStringNotContainsStringIgnoringCase( 'jane.doe', $dump );
+		$this->assertStringNotContainsString( (string) get_option( 'admin_email' ), $dump );
+		$this->assertSame( MailLog::mask( (string) get_option( 'admin_email' ) ), $row->sender_masked );
 		$this->assertStringNotContainsString( 'Secret', $dump );
 		$this->assertSame( [ 'succeeded' ], $this->fired );
 	}
 
 	public function test_rejection_is_logged_with_the_reason_and_not_retried(): void {
 		$this->expectErrorLog();
-		$this->respond( [ 'status' => 403, 'error' => 'The from address admin@example.org does not match a verified Sender Identity.' ] );
+		$this->respond( [ 'status' => 403, 'error' => 'The from address admin@example.org does not match. SUBJECT-SENTINEL tok_8f3kd9' ] );
 		$this->assertFalse( wp_mail( 'a@example.com', 'S', 'B' ) );
 		$row = $this->row( 'a@example.com' );
 		$this->assertSame( [ 'failed', '403', 'sender_or_permission_rejected' ], [ $row->status, $row->http_code, $row->error_code ] );
-		$this->assertStringContainsString( '[address] does not match a verified Sender Identity', $row->detail );
+		$this->assertStringContainsString( 'refused the sender address', $row->detail );
+		$this->assertNoLeak( 'admin@example.org', 'SUBJECT-SENTINEL', 'tok_8f3kd9' );
 		$this->assertSame( 0, $this->queued() );
 		$this->assertStringStartsWith( 'failed:sender_or_permission_rejected', $this->fired[0] );
 		$this->assertStringContainsString( '"code":"sender_or_permission_rejected"', $this->records );
@@ -295,9 +341,11 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		$this->assertSame( 403, $this->webhook( [ $event( 'd1@example.com', 'delivered' ) ], false, '' ) );
 		$this->assertSame( 'accepted', $this->row( 'd1@example.com' )->status );
 
-		$this->assertSame( 204, $this->webhook( [ $event( 'd1@example.com', 'delivered' ), $event( 'd2@example.com', 'bounce', [ 'reason' => '550 unknown user d2@example.com' ] ), [ 'event' => 'delivered', 'email' => 'other@example.com' ] ] ) );
+		$this->assertSame( 204, $this->webhook( [ $event( 'd1@example.com', 'delivered' ), $event( 'd2@example.com', 'bounce', [ 'reason' => '550 no d2@example.com BODY-SENTINEL tok_77', 'bounce_classification' => 'Invalid Address' ] ), [ 'event' => 'delivered', 'email' => 'other@example.com' ] ] ) );
 		$this->assertSame( 'delivered', $this->row( 'd1@example.com' )->status );
-		$this->assertSame( [ 'bounced', '550 unknown user [address]' ], [ $this->row( 'd2@example.com' )->status, $this->row( 'd2@example.com' )->detail ] );
+		$this->assertSame( [ 'bounced', 'The address does not exist.' ], [ $this->row( 'd2@example.com' )->status, $this->row( 'd2@example.com' )->detail ] );
+
+		$this->assertNoLeak( 'd2@example.com', 'BODY-SENTINEL', 'tok_77' );
 
 		$this->webhook( [ $event( 'd1@example.com', 'deferred' ), $event( 'd2@example.com', 'delivered' ) ] );
 		$this->assertSame( 'delivered', $this->row( 'd1@example.com' )->status, 'Late events do not undo a final result.' );
@@ -344,5 +392,225 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		$this->assertTrue( $sent );
 		$this->assertCount( 1, $this->requests() );
 		$this->assertStringContainsString( 'log_write_failed', $this->records );
+	}
+
+	public function test_a_stale_reader_cannot_claim_a_rescheduled_message(): void {
+		global $wpdb;
+		$this->respond( [ 'status' => 503 ] );
+		wp_mail( 'race@example.com', 'S', 'B' );
+		$this->make_due();
+		// Another worker claims, fails and reschedules between this worker's read and lock.
+		$this->on_query(
+			'/^\s*UPDATE.*SET locked_at/s',
+			static function () use ( $wpdb ): void {
+				$wpdb->query( 'UPDATE ' . Schema::queue_table() . " SET attempts = 2, next_attempt_at = '2099-01-01 00:00:00'" );
+			}
+		);
+		$this->assertSame( 0, $this->mailer->process_queue() );
+		$this->assertCount( 1, $this->requests() );
+		$row = $wpdb->get_row( 'SELECT attempts, locked_at FROM ' . Schema::queue_table() );
+		$this->assertSame( [ '2', null ], [ $row->attempts, $row->locked_at ] );
+	}
+
+	public function test_a_stale_sweep_cannot_close_a_rescheduled_message(): void {
+		global $wpdb;
+		$this->respond( [ 'status' => 503 ] );
+		wp_mail( 'sweep@example.com', 'S', 'B' );
+		$wpdb->query( 'UPDATE ' . Schema::queue_table() . " SET locked_at = '2020-01-01 00:00:00'" );
+		$this->on_query(
+			'/^\s*(UPDATE|DELETE)/',
+			static function () use ( $wpdb ): void {
+				$wpdb->query( 'UPDATE ' . Schema::queue_table() . " SET attempts = 2, next_attempt_at = '2099-01-01 00:00:00', locked_at = NULL" );
+			}
+		);
+		$this->mailer->process_queue();
+		$this->assertSame( 1, $this->queued() );
+		$this->assertSame( 'retrying', $this->row( 'sweep@example.com' )->status );
+	}
+
+	public function test_a_retry_runs_as_the_site_that_sent_it(): void {
+		$site = $this->site( [ 'domain' => 'retry.test' ] );
+		$main = get_current_blog_id();
+		add_filter( 'sparxstar_sendgrid/api_key', static fn(): string => 'key-' . get_current_blog_id() );
+		$seen = [];
+		add_action(
+            'wp_mail_succeeded',
+            static function () use ( &$seen ): void {
+			$seen[] = get_current_blog_id();
+			throw new \RuntimeException( 'broken plugin' );
+            } 
+        );
+		$this->respond( [ 'status' => 503 ], [ 'status' => 503 ] );
+		foreach ( [ 'one@example.com', 'two@example.com' ] as $email ) {
+			switch_to_blog( $site );
+			wp_mail( $email, 'S', 'B' );
+			restore_current_blog();
+		}
+		$this->make_due();
+		$this->assertSame( 2, $this->mailer->process_queue(), 'A broken callback does not stop the queue.' );
+		$this->assertSame( array_fill( 0, 4, 'Bearer key-' . $site ), array_column( $this->requests(), 'auth' ) );
+		$this->assertSame( [ $site, $site ], $seen );
+		$this->assertSame( $main, get_current_blog_id() );
+		$this->assertFalse( ms_is_switched() );
+		$this->assertSame( 'accepted', $this->row( 'two@example.com' )->status );
+		$this->assertSame( 0, $this->queued() );
+		$this->assertStringContainsString( 'hook_failed', $this->records );
+	}
+
+	public function test_a_retry_for_a_deleted_site_is_closed(): void {
+		$site = $this->site( [ 'domain' => 'gone.test' ] );
+		$this->respond( [ 'status' => 503 ] );
+		switch_to_blog( $site );
+		wp_mail( 'gone@example.com', 'S', 'B' );
+		restore_current_blog();
+		wp_delete_site( $site );
+		$this->make_due();
+		$this->assertSame( 0, $this->mailer->process_queue() );
+		$this->assertSame( [ 'failed', 'site_unavailable' ], [ $this->row( 'gone@example.com' )->status, $this->row( 'gone@example.com' )->error_code ] );
+		$this->assertSame( 0, $this->queued() );
+		$this->assertCount( 1, $this->requests() );
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'broken_installs' )]
+	public function test_a_broken_install_blocks_mail_instead_of_using_php_mail( string $code, ?string $runtime, string $from = '', string $to = '' ): void {
+		$this->expectErrorLog();
+		remove_all_filters( 'pre_wp_mail' );
+		$reached = false;
+		add_action(
+            'phpmailer_init',
+            static function () use ( &$reached ): void {
+			$reached = true;
+            } 
+        );
+		$file = SPARX_MOCK_DIR . '/error.log';
+		$old  = ini_set( 'error_log', $file );
+		$this->load( $runtime, $from, $to );
+		$sent = wp_mail( 'blocked@example.com', 'SUBJECT-SENTINEL', 'B' );
+		ini_set( 'error_log', (string) $old );
+		error_log( 'checked' );
+		$this->assertFalse( $sent );
+		$this->assertFalse( $reached );
+		$log = (string) file_get_contents( $file );
+		$this->assertStringContainsString( '"event":"mail_blocked","outcome":"failure","code":"' . $code . '"', $log );
+		$this->assertStringNotContainsString( 'blocked@example.com', $log );
+		$this->assertStringNotContainsString( 'SENTINEL', $log );
+	}
+
+	/** @return array<string, array<int, string|null>> */
+	public static function broken_installs(): array {
+		return [
+			'missing files'   => [ 'runtime_files_missing', null ],
+			'old PHP'         => [ 'php_version_unsupported', '<?php', 'PHP_VERSION_ID < 80300', 'PHP_VERSION_ID < 990000' ],
+			'startup failure' => [ 'bootstrap_exception', '<?php throw new RuntimeException( "x" );' ],
+		];
+	}
+
+	public function test_networks_are_kept_apart(): void {
+		global $wpdb, $current_site;
+		$first  = get_current_network_id();
+		$second = self::factory()->network->create( [ 'domain' => 'second.test', 'path' => '/' ] );
+		$site   = $this->site( [ 'domain' => 'second.test', 'path' => '/', 'site_id' => $second ] );
+		$this->respond( [ 'status' => 503 ], [ 'status' => 401 ] );
+		switch_to_blog( $site );
+		wp_mail( 'queued@second.test', 'S', 'B' );
+		wp_mail( 'failed@second.test', 'S', 'B' );
+		restore_current_blog();
+		$this->make_due();
+
+		$this->assertSame( [], $this->log->find( [] ) );
+		$this->assertSame( [], $this->log->find( [ 'blog_id' => $site ] ) );
+		$this->assertSame( 0, $this->log->recent_failures() );
+		$this->assertSame( 0, ( new RetryQueue( $this->log ) )->overdue() );
+		$this->assertSame( 0, $this->mailer->process_queue() );
+
+		wp_set_current_user( self::factory()->user->create() );
+		grant_super_admin( get_current_user_id() );
+		$_POST    = [ 'sparx_action' => 'test', 'sparx_test_email' => 'x@example.com', 'sparx_test_blog' => (string) $site ];
+		$_REQUEST = [ '_wpnonce' => wp_create_nonce( 'sparx_sendgrid' ) ];
+		ob_start();
+		( new AdminPage( $this->log, new RetryQueue( $this->log ) ) )->render();
+		$page  = (string) ob_get_clean();
+		$_POST = $_REQUEST = [];
+		$this->assertStringContainsString( 'choose a site', $page );
+		$this->assertStringNotContainsString( 'second.test', $page );
+		$this->assertCount( 2, $this->requests(), 'No test email was sent for the other network.' );
+
+		$old          = $current_site;
+		$current_site = get_network( $second );
+		try {
+			$this->assertCount( 2, $this->log->find( [] ) );
+			$this->assertSame( 1, $this->log->recent_failures() );
+			$this->assertSame( 1, ( new RetryQueue( $this->log ) )->overdue() );
+			$this->assertSame( 1, $this->mailer->process_queue() );
+			$id = $this->row( 'queued@second.test' )->message_id;
+		} finally {
+			$current_site = $old;
+		}
+
+		// A report received by the first network is recorded on the network that sent the message.
+		$this->webhook( [ [ 'email' => 'queued@second.test', 'event' => 'delivered', 'timestamp' => 1000, 'sparx_message_id' => $id ] ] );
+		$this->assertSame( 1000, (int) get_network_option( $second, EventWebhook::LAST_EVENT ) );
+		$this->assertSame( 0, (int) get_network_option( $first, EventWebhook::LAST_EVENT ) );
+		$this->assertSame( 'delivered', $wpdb->get_var( 'SELECT status FROM ' . Schema::log_table() . " WHERE message_id = '$id'" ) );
+
+		$wpdb->query( 'UPDATE ' . Schema::log_table() . " SET created_at = '2020-01-01'" );
+		$this->log->prune();
+		$count = 'SELECT COUNT(id) FROM ' . Schema::log_table();
+		$this->assertSame( '2', $wpdb->get_var( $count ), 'Each network prunes its own entries.' );
+		$wpdb->delete( $wpdb->site, [ 'id' => $second ] );
+		$this->log->prune();
+		$this->assertSame( '0', $wpdb->get_var( $count ), 'Entries of a deleted network are pruned.' );
+	}
+
+	public function test_replayed_reports_change_nothing(): void {
+		global $wpdb;
+		foreach ( [ 'delay', 'done', 'bounce', 'drop' ] as $name ) {
+			wp_mail( $name . '@example.com', 'S', 'B', 'X-Sparxstar-Mail-Type: account' );
+		}
+		$event = fn( string $name, string $type, int $time, array $more = [] ): array => [ 'email' => $name . '@example.com', 'event' => $type, 'timestamp' => $time, 'sparx_message_id' => $this->row( $name . '@example.com' )->message_id ] + $more;
+		$batch = [
+			$event( 'delay', 'deferred', 100 ),
+			$event( 'done', 'delivered', 101 ),
+			$event( 'bounce', 'delivered', 101 ),
+			$event( 'bounce', 'bounce', 102, [ 'bounce_classification' => 'Technical' ] ),
+			$event( 'drop', 'dropped', 103, [ 'reason' => 'Bounced Address' ] ),
+			$event( 'done', 'open', 104 ),
+			$event( 'done', 'click', 105 ),
+		];
+		$this->assertSame( 204, $this->webhook( $batch ) );
+		$this->assertSame( 1, substr_count( $this->records, 'account_mail_tracked' ) );
+		$this->assertSame( [ 'delayed', 'delivered', 'bounced', 'dropped' ], array_map( fn( $n ) => $this->row( $n . '@example.com' )->status, [ 'delay', 'done', 'bounce', 'drop' ] ) );
+
+		$wpdb->query( 'UPDATE ' . Schema::log_table() . " SET updated_at = '2020-01-01 00:00:00'" );
+		update_site_option( EventWebhook::TRACKED, 1 );
+		$this->assertSame( 204, $this->webhook( $batch ) );
+		$this->assertSame( 204, $this->webhook( [ $event( 'done', 'deferred', 99 ), $event( 'drop', 'delivered', 99 ) ] ) );
+		$this->assertSame( [ '2020-01-01 00:00:00' ], $wpdb->get_col( 'SELECT DISTINCT updated_at FROM ' . Schema::log_table() ) );
+		$this->assertSame( 1, substr_count( $this->records, 'account_mail_tracked' ) );
+		$this->assertSame( 1, (int) get_site_option( EventWebhook::TRACKED ) );
+		$this->assertSame( 105, (int) get_site_option( EventWebhook::LAST_EVENT ) );
+
+		// A real late report still counts.
+		$this->webhook( [ $event( 'delay', 'delivered', 200 ) ] );
+		$this->assertSame( 'delivered', $this->row( 'delay@example.com' )->status );
+	}
+
+	public function test_a_failed_queue_deletion_is_reported_and_retried_without_sending(): void {
+		global $wpdb;
+		$this->respond( [ 'status' => 503 ] );
+		wp_mail( 'del@example.com', 'S', 'B' );
+		$this->make_due();
+		$this->on_query( '/^\s*DELETE FROM `?' . Schema::queue_table() . '/', static fn(): string => 'DELETE FROM no_such_table' );
+		$this->assertSame( 1, $this->mailer->process_queue() );
+		$this->assertStringContainsString( 'queue_delete_failed', $this->records );
+		$this->assertSame( 1, $this->queued() );
+		$this->assertSame( 0, $this->mailer->process_queue(), 'The finished message is not sent again.' );
+
+		$wpdb->query( 'UPDATE ' . Schema::queue_table() . " SET locked_at = '2020-01-01 00:00:00'" );
+		$this->mailer->process_queue();
+		$this->assertSame( 0, $this->queued() );
+		$this->assertCount( 2, $this->requests() );
+		$this->assertSame( 'accepted', $this->row( 'del@example.com' )->status );
+		$this->assertStringNotContainsString( 'outcome_unknown', $this->records );
 	}
 }

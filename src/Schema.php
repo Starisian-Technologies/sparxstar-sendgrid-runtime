@@ -27,7 +27,8 @@ declare(strict_types=1);
 namespace Starisian\Sparxstar\SendGrid;
 
 /**
- * Creates the two network-wide tables. MU-plugins have no activation hook.
+ * Creates the two tables, shared by every network of the installation. Each row
+ * belongs to one network. MU-plugins have no activation hook.
  */
 final class Schema {
 
@@ -51,6 +52,16 @@ final class Schema {
 	}
 
 	/**
+	 * Network that a site belongs to. switch_to_blog() does not change the current network.
+	 *
+	 * @param int $blog_id Site.
+	 */
+	public static function network_of( int $blog_id ): int {
+		$site = get_site( $blog_id );
+		return null !== $site ? (int) $site->network_id : get_current_network_id();
+	}
+
+	/**
 	 * Create or upgrade the tables when this code expects a newer version.
 	 */
 	public static function maybe_install(): void {
@@ -65,11 +76,12 @@ final class Schema {
 		$create_log   = "CREATE TABLE IF NOT EXISTS {$log} (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 			message_id char(36) NOT NULL,
+			network_id bigint(20) unsigned NOT NULL,
 			blog_id bigint(20) unsigned NOT NULL,
 			recipient_hash char(64) NOT NULL,
 			recipient_masked varchar(190) NOT NULL,
 			mail_type varchar(20) NOT NULL,
-			sender varchar(190) NOT NULL,
+			sender_masked varchar(190) NOT NULL,
 			status varchar(20) NOT NULL,
 			attempts smallint(5) unsigned NOT NULL DEFAULT 0,
 			http_code smallint(5) unsigned NOT NULL DEFAULT 0,
@@ -78,16 +90,19 @@ final class Schema {
 			sendgrid_id varchar(191) NOT NULL DEFAULT '',
 			created_at datetime NOT NULL,
 			updated_at datetime NOT NULL,
+			tracked_at datetime DEFAULT NULL,
 			PRIMARY KEY (id),
 			UNIQUE KEY message_recipient (message_id,recipient_hash),
 			KEY recipient_hash (recipient_hash,created_at),
 			KEY blog_created (blog_id,created_at),
-			KEY status_created (status,created_at),
+			KEY network_created (network_id,created_at),
+			KEY status_created (network_id,status,created_at),
 			KEY created_at (created_at)
 			) {$collate}";
 		$create_queue = "CREATE TABLE IF NOT EXISTS {$queue} (
 			id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
 			message_id char(36) NOT NULL,
+			network_id bigint(20) unsigned NOT NULL,
 			blog_id bigint(20) unsigned NOT NULL,
 			payload longblob NOT NULL,
 			attempts smallint(5) unsigned NOT NULL,
@@ -96,7 +111,7 @@ final class Schema {
 			created_at datetime NOT NULL,
 			PRIMARY KEY (id),
 			UNIQUE KEY message_id (message_id),
-			KEY next_attempt_at (next_attempt_at)
+			KEY next_attempt_at (network_id,next_attempt_at)
 			) {$collate}";
 
 		foreach ( [

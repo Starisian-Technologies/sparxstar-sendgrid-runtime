@@ -29,9 +29,10 @@ namespace Starisian\Sparxstar\SendGrid;
 /**
  * One row per recipient per message.
  *
- * Holds a masked address and a keyed hash of the address, so an administrator
- * can look up an exact address without the log listing any. Subjects and
- * bodies are never stored here. Problems with the log never stop a message.
+ * Holds masked addresses and a keyed hash of the recipient, so an administrator
+ * can look up an exact address without the log listing any. Subjects, bodies and
+ * text written by SendGrid or a mail server are never stored here. Reads and
+ * pruning cover the current network only. Problems with the log never stop a message.
  */
 final class MailLog {
 
@@ -86,17 +87,6 @@ final class MailLog {
 	}
 
 	/**
-	 * Remove addresses and markup from provider text and shorten it.
-	 *
-	 * @param string $text Provider text.
-	 */
-	public static function safe_detail( string $text ): string {
-		$text = (string) preg_replace( '/[^\s<>"\'(),;:]+@[^\s<>"\'(),;]+/u', '[address]', mb_scrub( $text ) );
-		$text = (string) preg_replace( '~https?://\S+~i', '[link]', $text );
-		return mb_substr( sanitize_text_field( $text ), 0, 255 );
-	}
-
-	/**
 	 * Record a message before it is sent, so an interrupted send leaves a trace.
 	 *
 	 * @param string             $message_id Message ID.
@@ -117,18 +107,21 @@ final class MailLog {
 		string $detail = ''
 	): void {
 		global $wpdb;
-		$now = self::now();
+		$now     = self::now();
+		$blog_id = get_current_blog_id();
+		$network = Schema::network_of( $blog_id );
 		foreach ( array_chunk( $emails, 100 ) as $chunk ) {
 			$values = [];
 			foreach ( $chunk as $email ) {
 				array_push(
 					$values,
 					$message_id,
-					get_current_blog_id(),
+					$network,
+					$blog_id,
 					self::hash( $email ),
 					self::mask( $email ),
 					$type,
-					$sender,
+					self::mask( $sender ),
 					$status,
 					$code,
 					$detail,
@@ -136,12 +129,12 @@ final class MailLog {
 					$now
 				);
 			}
-			$rows = implode( ',', array_fill( 0, count( $chunk ), '(%s,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s)' ) );
+			$rows = implode( ',', array_fill( 0, count( $chunk ), '(%s,%d,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s)' ) );
 			$this->write(
 				// phpcs:disable WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders -- $rows holds placeholders only.
 				$wpdb->prepare(
-					'INSERT IGNORE INTO %i (message_id,blog_id,recipient_hash,recipient_masked,mail_type,
-						sender,status,error_code,detail,created_at,updated_at) VALUES ' . $rows,
+					'INSERT IGNORE INTO %i (message_id,network_id,blog_id,recipient_hash,recipient_masked,mail_type,
+						sender_masked,status,error_code,detail,created_at,updated_at) VALUES ' . $rows,
 					Schema::log_table(),
 					...$values
 				)
@@ -188,6 +181,10 @@ final class MailLog {
 	/**
 	 * Apply a verified delivery event from SendGrid.
 	 *
+	 * A status only moves forward: delayed, then delivered, then bounced or
+	 * dropped (a bounce can follow a delivery). So a repeated, replayed or late
+	 * event changes nothing, not even the time of the last update.
+	 *
 	 * @param string $message_id Message ID.
 	 * @param string $email      Recipient address in the event.
 	 * @param string $status     New status.
@@ -196,18 +193,18 @@ final class MailLog {
 	 */
 	public function apply_event( string $message_id, string $email, string $status, string $detail ): bool {
 		global $wpdb;
-		// Final results are not undone by late events. A bounce can follow a delivery.
-		$keep = match ( $status ) {
-			self::DELAYED   => [ self::DELIVERED, self::BOUNCED, self::DROPPED ],
-			self::DELIVERED => [ self::BOUNCED, self::DROPPED, self::DELIVERED ],
-			default         => [ '', '', '' ],
+		$final = [ self::BOUNCED, self::DROPPED ];
+		$keep  = match ( $status ) {
+			self::DELAYED   => [ ...$final, self::DELIVERED, self::DELAYED ],
+			self::DELIVERED => [ ...$final, self::DELIVERED, '' ],
+			default         => [ ...$final, '', '' ],
 		};
 		return $this->write(
 			$wpdb->prepare(
 				'UPDATE %i
 					SET status = %s, error_code = %s, detail = %s, updated_at = %s
 					WHERE message_id = %s AND recipient_hash = %s
-					AND status NOT IN (%s, %s, %s)',
+					AND status NOT IN (%s, %s, %s, %s)',
 				Schema::log_table(),
 				$status,
 				self::DELIVERED === $status ? '' : 'recipient_' . $status,
@@ -221,22 +218,58 @@ final class MailLog {
 	}
 
 	/**
-	 * Whether a message was logged as account mail.
+	 * Note that SendGrid tracked an account message.
+	 *
+	 * @param string $message_id Message ID.
+	 * @return bool True the first time only, and only for account mail.
+	 */
+	public function mark_tracked( string $message_id ): bool {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return 0 < (int) $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET tracked_at = %s WHERE message_id = %s AND mail_type = %s AND tracked_at IS NULL',
+				Schema::log_table(),
+				self::now(),
+				$message_id,
+				MailType::ACCOUNT
+			)
+		);
+	}
+
+	/**
+	 * Network that a logged message belongs to, or 0 when it is not in the log.
+	 *
+	 * @param string $message_id Message ID.
+	 * @return int|null Null when the database failed.
+	 */
+	public function network_of( string $message_id ): ?int {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$network = $wpdb->get_var(
+			$wpdb->prepare( 'SELECT network_id FROM %i WHERE message_id = %s LIMIT 1', Schema::log_table(), $message_id )
+		);
+		return '' === $wpdb->last_error ? (int) $network : null;
+	}
+
+	/**
+	 * Whether the log already holds a result for every recipient of a message.
 	 *
 	 * @param string $message_id Message ID.
 	 */
-	public function is_account_mail( string $message_id ): bool {
+	public function is_finished( string $message_id ): bool {
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-		return MailType::ACCOUNT === $wpdb->get_var(
+		$open = $wpdb->get_var(
 			$wpdb->prepare(
-				'SELECT mail_type
-				FROM %i
-				WHERE message_id = %s LIMIT 1',
+				'SELECT SUM(status IN (%s, %s)) FROM %i WHERE message_id = %s',
+				self::SENDING,
+				self::RETRYING,
 				Schema::log_table(),
-				$message_id 
+				$message_id
 			)
 		);
+		return null !== $open && 0 === (int) $open;
 	}
 
 	/**
@@ -249,8 +282,8 @@ final class MailLog {
 	 */
 	public function find( array $filters, int $limit = 50, int $offset = 0 ): array {
 		global $wpdb;
-		$where  = [ '1 = 1' ];
-		$values = [ Schema::log_table() ];
+		$where  = [ 'network_id = %d' ];
+		$values = [ Schema::log_table(), get_current_network_id() ];
 		if ( '' !== ( $filters['email'] ?? '' ) ) {
 			$where[]  = 'recipient_hash = %s';
 			$values[] = self::hash( $filters['email'] );
@@ -272,7 +305,8 @@ final class MailLog {
 			$values[] = $filters['to'] . ' 23:59:59';
 		}
 		array_push( $values, max( 1, min( 500, $limit ) ), max( 0, $offset ) );
-		$sql = 'SELECT id, message_id, blog_id, recipient_masked, mail_type, sender, status, attempts, http_code, error_code, detail, sendgrid_id,
+		$sql = 'SELECT id, message_id, blog_id, recipient_masked, mail_type, sender_masked,
+			status, attempts, http_code, error_code, detail, sendgrid_id,
 			created_at, updated_at
 			FROM %i
 			WHERE ' . implode( ' AND ', $where ) . '
@@ -290,8 +324,9 @@ final class MailLog {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		return (int) $wpdb->get_var(
 			$wpdb->prepare(
-				'SELECT COUNT(DISTINCT message_id) FROM %i WHERE status = %s AND created_at >= %s',
+				'SELECT COUNT(DISTINCT message_id) FROM %i WHERE network_id = %d AND status = %s AND created_at >= %s',
 				Schema::log_table(),
+				get_current_network_id(),
 				self::FAILED,
 				gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS )
 			)
@@ -299,7 +334,8 @@ final class MailLog {
 	}
 
 	/**
-	 * Delete entries past the retention period, in batches.
+	 * Delete entries past the retention period, in batches. Also covers networks
+	 * that no longer exist, because nothing else would delete their entries.
 	 */
 	public function prune(): void {
 		global $wpdb;
@@ -310,9 +346,12 @@ final class MailLog {
 				$wpdb->prepare(
 					'DELETE
 				FROM %i
-				WHERE created_at < %s LIMIT 1000',
+				WHERE created_at < %s
+				AND (network_id = %d OR network_id NOT IN (SELECT id FROM %i)) LIMIT 1000',
 					Schema::log_table(),
-					$before 
+					$before,
+					get_current_network_id(),
+					$wpdb->site
 				) 
 			);
 			if ( false === $deleted ) {

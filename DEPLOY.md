@@ -28,17 +28,19 @@ For WordPress multisite on a DigitalOcean Droplet. Deploy only a release the own
    define( 'SPARXSTAR_SENDGRID_API_KEY', '...' );
    ```
 
-The first page load creates two tables, `sparx_sendgrid_log` and `sparx_sendgrid_queue`, with the network's table prefix.
+The first page load creates two tables, `sparx_sendgrid_log` and `sparx_sendgrid_queue`, with the installation's table prefix.
+
+If the runtime's files are missing, PHP is too old, or the runtime cannot start, `wp_mail()` returns `false` and each blocked email is recorded in the PHP error log. WordPress does not fall back to PHP mail.
 
 ## 3. Run WordPress cron every minute
 
-Retries and log clean-up use WordPress cron on the **main site**. Without a system cron they wait for a visitor. Add to the crontab of the web server user:
+Retries and log clean-up use WordPress cron on the **main site of each network**. Without a system cron they wait for a visitor. Add to the crontab of the web server user:
 
 ```cron
 * * * * * wp --path=<WordPress directory> --url=<main site URL> cron event run --due-now --quiet
 ```
 
-Network Admin shows a warning if retries run more than 15 minutes late.
+If the installation has several networks, add one line for the main site of each. Network Admin shows a warning if retries run more than 15 minutes late.
 
 ## 4. Turn on delivery reports
 

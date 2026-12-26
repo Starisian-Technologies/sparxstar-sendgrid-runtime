@@ -31,6 +31,9 @@ namespace Starisian\Sparxstar\SendGrid;
  *
  * A retry needs the full message, so it is encrypted with a key derived from
  * wp-config.php and deleted as soon as the message is accepted or given up on.
+ * Each network processes its own messages.
+ *
+ * A locked row is never sent again. If it stays locked, release_stale() closes it.
  */
 final class RetryQueue {
 
@@ -50,19 +53,17 @@ final class RetryQueue {
 	public function __construct( private readonly MailLog $log ) {}
 
 	/**
-	 * Schedule another attempt.
+	 * Store a message after its first attempt failed.
 	 *
 	 * @param string $message_id Message ID.
 	 * @param int    $blog_id    Subsite that sent it.
 	 * @param string $json       Request body.
-	 * @param int    $attempts   Attempts already made.
 	 * @param int    $min_delay  Minimum wait in seconds.
-	 * @return bool False when no attempts are left or it could not be stored.
+	 * @return bool False when it could not be stored.
 	 */
-	public function push( string $message_id, int $blog_id, string $json, int $attempts, int $min_delay ): bool {
+	public function push( string $message_id, int $blog_id, string $json, int $min_delay ): bool {
 		global $wpdb;
-		$delay = self::DELAYS[ $attempts - 1 ] ?? null;
-		if ( null === $delay || strlen( $json ) > self::MAX_PAYLOAD ) {
+		if ( strlen( $json ) > self::MAX_PAYLOAD ) {
 			return false;
 		}
 		try {
@@ -76,21 +77,53 @@ final class RetryQueue {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$done = $wpdb->query(
 			$wpdb->prepare(
-				'INSERT INTO %i (message_id, blog_id, payload, attempts, next_attempt_at, created_at)
-					VALUES (%s, %d, UNHEX(%s), %d, %s, %s)
-					ON DUPLICATE KEY UPDATE attempts = VALUES(attempts), next_attempt_at = VALUES(next_attempt_at), locked_at = NULL',
+				'INSERT INTO %i (message_id, network_id, blog_id, payload, attempts, next_attempt_at, created_at)
+					VALUES (%s, %d, %d, UNHEX(%s), 1, %s, %s)',
 				Schema::queue_table(),
 				$message_id,
+				Schema::network_of( $blog_id ),
 				$blog_id,
 				bin2hex( $payload ),
-				$attempts,
-				gmdate( 'Y-m-d H:i:s', time() + max( $delay, $min_delay ) ),
+				gmdate( 'Y-m-d H:i:s', time() + max( self::DELAYS[0], $min_delay ) ),
 				MailLog::now()
 			)
 		);
 		$wpdb->suppress_errors( $previous );
 		if ( false === $done ) {
 			Diagnostics::record( 'error', 'queue_write_failed', 'database_error', $message_id );
+			return false;
+		}
+		return true;
+	}
+
+	/**
+	 * Schedule the next attempt of a claimed message.
+	 *
+	 * @param string $message_id Message ID.
+	 * @param int    $attempts   Attempts made, including the one that just failed.
+	 * @param int    $min_delay  Minimum wait in seconds.
+	 * @return bool False when no attempts are left or the claim was lost.
+	 */
+	public function reschedule( string $message_id, int $attempts, int $min_delay ): bool {
+		global $wpdb;
+		$delay = self::DELAYS[ $attempts - 1 ] ?? null;
+		if ( null === $delay ) {
+			return false;
+		}
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$done = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET attempts = %d, next_attempt_at = %s, locked_at = NULL
+					WHERE message_id = %s AND attempts = %d AND locked_at IS NOT NULL',
+				Schema::queue_table(),
+				$attempts,
+				gmdate( 'Y-m-d H:i:s', time() + max( $delay, $min_delay ) ),
+				$message_id,
+				$attempts - 1
+			)
+		);
+		if ( 1 !== $done ) {
+			Diagnostics::record( 'error', 'queue_write_failed', false === $done ? 'database_error' : 'claim_lost', $message_id );
 			return false;
 		}
 		return true;
@@ -108,28 +141,19 @@ final class RetryQueue {
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 			$row = $wpdb->get_row(
 				$wpdb->prepare(
-					'SELECT id, message_id, blog_id, payload, attempts, created_at
+					'SELECT id, message_id, blog_id, payload, attempts, next_attempt_at, locked_at, created_at
 						FROM %i
-						WHERE next_attempt_at <= %s AND locked_at IS NULL
+						WHERE network_id = %d AND next_attempt_at <= %s AND locked_at IS NULL
 						ORDER BY next_attempt_at, id LIMIT 1',
 					$table,
+					get_current_network_id(),
 					MailLog::now()
 				)
 			);
 			if ( ! $row ) {
 				return null;
 			}
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-			if ( 1 !== $wpdb->query(
-				$wpdb->prepare(
-					'UPDATE %i
-				SET locked_at = %s
-				WHERE id = %d AND locked_at IS NULL',
-					$table,
-					MailLog::now(),
-					$row->id 
-				) 
-			) ) {
+			if ( ! $this->lock( $row ) ) {
 				continue; // Another process took it.
 			}
 			if ( strtotime( $row->created_at . ' UTC' ) < time() - self::MAX_AGE ) {
@@ -154,31 +178,84 @@ final class RetryQueue {
 	/**
 	 * Remove a message that is finished.
 	 *
+	 * If this fails the row stays locked, so it is not sent again, and
+	 * release_stale() tries the removal again.
+	 *
 	 * @param string $message_id Message ID.
 	 */
 	public function remove( string $message_id ): void {
 		global $wpdb;
+		$previous = $wpdb->suppress_errors( true );
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
-		$wpdb->delete( Schema::queue_table(), [ 'message_id' => $message_id ] );
+		$done = $wpdb->delete( Schema::queue_table(), [ 'message_id' => $message_id ] );
+		$wpdb->suppress_errors( $previous );
+		if ( false === $done ) {
+			Diagnostics::record( 'error', 'queue_delete_failed', 'database_error', $message_id );
+		}
 	}
 
 	/**
-	 * Close messages whose attempt was interrupted. They may have been sent, so
-	 * they are not sent again.
+	 * Close messages that stayed locked. Either the attempt was interrupted, so
+	 * the message may have been sent, or it finished and could not be removed.
+	 * They are not sent again.
 	 */
 	public function release_stale(): void {
 		global $wpdb;
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		$rows = $wpdb->get_results(
 			$wpdb->prepare(
-				'SELECT message_id, blog_id, attempts FROM %i WHERE locked_at < %s LIMIT 100',
+				'SELECT id, message_id, blog_id, attempts, next_attempt_at, locked_at FROM %i WHERE network_id = %d AND locked_at < %s LIMIT 100',
 				Schema::queue_table(),
+				get_current_network_id(),
 				gmdate( 'Y-m-d H:i:s', time() - self::LOCK )
 			)
 		);
 		foreach ( (array) $rows as $row ) {
-			$this->give_up( $row, 'outcome_unknown', 'The retry was interrupted. The email may have been sent.' );
+			if ( ! $this->lock( $row ) ) {
+				continue; // Changed since it was read.
+			}
+			if ( $this->log->is_finished( (string) $row->message_id ) ) {
+				$this->remove( (string) $row->message_id );
+			} else {
+				$this->give_up( $row, 'outcome_unknown', 'The retry was interrupted. The email may have been sent.' );
+			}
 		}
+	}
+
+	/**
+	 * Delete messages of networks that no longer exist. No cron runs for them.
+	 */
+	public function prune(): void {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		$done = $wpdb->query(
+			$wpdb->prepare( 'DELETE FROM %i WHERE network_id NOT IN (SELECT id FROM %i)', Schema::queue_table(), $wpdb->site )
+		);
+		if ( false === $done ) {
+			Diagnostics::record( 'error', 'queue_delete_failed', 'database_error' );
+		}
+	}
+
+	/**
+	 * Lock a row, but only if it is exactly as it was read.
+	 *
+	 * @param \stdClass $row Queue row.
+	 */
+	private function lock( \stdClass $row ): bool {
+		global $wpdb;
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
+		return 1 === $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE %i SET locked_at = %s
+					WHERE id = %d AND attempts = %d AND next_attempt_at = %s AND COALESCE(locked_at, '') = %s",
+				Schema::queue_table(),
+				MailLog::now(),
+				$row->id,
+				$row->attempts,
+				$row->next_attempt_at,
+				(string) $row->locked_at
+			)
+		);
 	}
 
 	/**
@@ -189,8 +266,9 @@ final class RetryQueue {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery
 		return (int) $wpdb->get_var(
 			$wpdb->prepare(
-				'SELECT COUNT(id) FROM %i WHERE next_attempt_at < %s',
+				'SELECT COUNT(id) FROM %i WHERE network_id = %d AND next_attempt_at < %s',
 				Schema::queue_table(),
+				get_current_network_id(),
 				gmdate( 'Y-m-d H:i:s', time() - 15 * MINUTE_IN_SECONDS )
 			)
 		);
@@ -203,7 +281,7 @@ final class RetryQueue {
 	 * @param string    $code   Error code.
 	 * @param string    $detail Safe explanation.
 	 */
-	private function give_up( \stdClass $row, string $code, string $detail ): void {
+	public function give_up( \stdClass $row, string $code, string $detail ): void {
 		$this->log->finish(
 			(string) $row->message_id,
 			MailLog::FAILED,

@@ -178,7 +178,8 @@ final class AdminPage {
 	private function handle_test(): void {
 		$email = $this->posted( 'sparx_test_email' );
 		$blog  = (int) $this->posted( 'sparx_test_blog' );
-		if ( ! is_email( $email ) || null === get_site( $blog ) ) {
+		$site  = get_site( $blog );
+		if ( ! is_email( $email ) || null === $site || get_current_network_id() !== (int) $site->network_id ) {
 			wp_admin_notice( __( 'Enter a valid email address and choose a site.', 'sparxstar-sendgrid-runtime' ), [ 'type' => 'error' ] );
 			return;
 		}
@@ -255,7 +256,7 @@ final class AdminPage {
 						<td><?php echo esc_html( $row->created_at ); ?></td>
 						<td><?php echo esc_html( null !== $site ? $site->domain . untrailingslashit( $site->path ) : '#' . $row->blog_id ); ?></td>
 						<td><?php echo esc_html( $row->recipient_masked ); ?></td>
-						<td><?php echo esc_html( $row->sender ); ?></td>
+						<td><?php echo esc_html( $row->sender_masked ); ?></td>
 						<td><strong><?php echo esc_html( self::label( $row->status ) ); ?></strong></td>
 						<td><?php echo esc_html( trim( $row->detail . ( '' !== $row->error_code ? ' [' . $row->error_code . ( $row->http_code > 202 ? ' ' . $row->http_code : '' ) . ']' : '' ) ) ); ?></td>
 						<td><?php echo esc_html( $row->attempts ); ?></td>
@@ -383,7 +384,12 @@ final class AdminPage {
 	 * @return array<int, \WP_Site>
 	 */
 	private function sites(): array {
-		return get_sites( [ 'number' => 100 ] );
+		return get_sites(
+			[
+				'number'     => 100,
+				'network_id' => get_current_network_id(),
+			]
+		);
 	}
 
 	/**

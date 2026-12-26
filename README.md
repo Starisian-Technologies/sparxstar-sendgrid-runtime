@@ -32,7 +32,7 @@ Go to **Network Admin → Sparxstar Mail** and search for the recipient's exact 
 
 Delayed, Delivered, Bounced and Dropped need [delivery reports](DEPLOY.md#4-turn-on-delivery-reports).
 
-Entries are kept for 30 days. The log shows a masked address (`j***@example.com`) and never stores subjects or message text.
+Entries are kept for 30 days. The log shows masked addresses (`j***@example.com`) and never stores subjects, message text, or text written by SendGrid or a mail server. Reasons are fixed explanations. For the original server response, look up the message in SendGrid.
 
 ## Retries
 
@@ -44,6 +44,12 @@ Entries are kept for 30 days. The log shows a masked address (`j***@example.com`
 | Connection lost after the message was handed over | No. It may have been sent, and a retry could send it twice. |
 
 There are up to five attempts, about 1, 5, 15 and 60 minutes apart. While a message waits, its full content is stored encrypted, then deleted once it is sent or given up on. `wp_mail()` returns `true` when a retry is scheduled.
+
+A retry runs in the context of the subsite that sent the message. If that site has been deleted, archived or marked as spam, the message is marked Failed instead.
+
+## Several networks
+
+With more than one network in an installation, each has its own log, retries, warnings and Network Admin page. Administrators of one network cannot see or send from another. One webhook can serve all of them: each report is recorded on the network that sent the message.
 
 ## Tracking and unsubscribes
 
@@ -72,6 +78,8 @@ SendGrid's documentation does not say whether these settings override the ones i
 | `sparxstar_sendgrid/before_send`, `sparxstar_sendgrid/after_send` | Before and after an attempt |
 | `sparxstar_sendgrid/diagnostic` | Every diagnostic record |
 | `wp_mail_succeeded`, `wp_mail_failed` | Core actions, fired as WordPress does |
+
+Add filters from a must-use or network-active plugin. Retries do not load plugins that are active on one subsite only.
 
 `wp_mail_from`, `wp_mail_from_name` and `phpmailer_init` have no effect. Messages with a `multipart/*` content type fail with `content_type_unsupported`.
 

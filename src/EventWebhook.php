@@ -31,6 +31,13 @@ namespace Starisian\Sparxstar\SendGrid;
  *
  * Signature scheme: ECDSA with SHA-256 over the timestamp and the raw body.
  * https://www.twilio.com/docs/sendgrid/for-developers/tracking-events/getting-started-event-webhook-security-features
+ *
+ * Replays: a signed request stays valid for ever, because SendGrid retries late
+ * and signs once. Applying it again changes nothing. Statuses only move forward,
+ * tracking is reported once per message, and the last report time comes from the event.
+ *
+ * Reports go to the network that sent the message, so one webhook can serve
+ * every network of the installation.
  */
 final class EventWebhook {
 
@@ -39,6 +46,29 @@ final class EventWebhook {
 	public const LAST_EVENT     = 'sparx_sendgrid_last_event';
 	public const TRACKED        = 'sparx_sendgrid_account_mail_tracked';
 	private const MAX_BYTES     = 5 * 1024 * 1024;
+
+	/**
+	 * Fixed explanations. The reason and response fields hold text written by the
+	 * recipient's mail server, which can quote the message, so it is not kept.
+	 * https://www.twilio.com/docs/sendgrid/for-developers/tracking-events/event
+	 */
+	private const BOUNCES = [
+		'Invalid Address'     => 'The address does not exist.',
+		'Mailbox Unavailable' => 'The mailbox is full, inactive or unavailable.',
+		'Technical'           => 'The recipient server had a technical problem.',
+		'Content'             => 'The recipient server refused the content.',
+		'Reputation'          => 'The recipient server refused it because of the sender reputation.',
+		'Frequency/Volume'    => 'The recipient server received too much mail from this sender.',
+	];
+	private const DROPS   = [
+		'Bounced Address'        => 'This address bounced before, so SendGrid did not try.',
+		'Unsubscribed Address'   => 'The recipient unsubscribed.',
+		'Group Unsubscribe'      => 'The recipient unsubscribed from this group.',
+		'Spam Reporting Address' => 'The recipient reported earlier mail as spam.',
+		'Invalid'                => 'SendGrid does not send to this address or domain.',
+		'Domain is not allowed'  => 'The SendGrid account does not allow this domain.',
+		'Expired'                => 'SendGrid could not deliver it in time.',
+	];
 
 	/**
 	 * Create the endpoint.
@@ -125,15 +155,27 @@ final class EventWebhook {
 		if ( ! is_array( $events ) ) {
 			return new \WP_REST_Response( null, 400 );
 		}
-		$ok = true;
+		$ok   = true;
+		$last = [];
 		foreach ( $events as $event ) {
 			$id    = is_array( $event ) ? ( $event[ MessageBuilder::MESSAGE_ID_ARG ] ?? null ) : null;
 			$email = is_array( $event ) ? ( $event['email'] ?? null ) : null;
 			if ( ! is_string( $id ) || ! wp_is_uuid( $id ) || ! is_string( $email ) ) {
-				continue; // Not sent by this runtime.
+				$network          = get_current_network_id(); // Not sent by this runtime, for example a SendGrid test.
+				$last[ $network ] = max( $last[ $network ] ?? 0, self::event_time( $event ) );
+				continue;
 			}
-			$name   = $event['event'] ?? '';
-			$status = match ( $name ) {
+			$network = $this->log->network_of( $id );
+			if ( null === $network ) {
+				$ok = false;
+				continue;
+			}
+			if ( 0 === $network ) {
+				continue; // No longer in the log.
+			}
+			$last[ $network ] = max( $last[ $network ] ?? 0, self::event_time( $event ) );
+			$name             = $event['event'] ?? '';
+			$status           = match ( $name ) {
 				'delivered' => MailLog::DELIVERED,
 				'deferred'  => MailLog::DELAYED,
 				'bounce'    => MailLog::BOUNCED,
@@ -141,18 +183,45 @@ final class EventWebhook {
 				default     => null,
 			};
 			if ( null !== $status ) {
-				$reason = $event['reason'] ?? $event['response'] ?? '';
-				$detail = MailLog::DELIVERED !== $status && is_string( $reason ) ? MailLog::safe_detail( $reason ) : '';
-				$ok     = $this->log->apply_event( $id, $email, $status, $detail ) && $ok;
-			} elseif ( in_array( $name, [ 'click', 'open' ], true ) && $this->log->is_account_mail( $id ) ) {
+				$ok = $this->log->apply_event( $id, $email, $status, self::explain( $status, $event ) ) && $ok;
+			} elseif ( in_array( $name, [ 'click', 'open' ], true ) && $this->log->mark_tracked( $id ) ) {
 				// SendGrid tracked a message that asked not to be tracked.
-				update_site_option( self::TRACKED, time() );
+				update_network_option( $network, self::TRACKED, time() );
 				Diagnostics::record( 'error', 'account_mail_tracked', 'tracking_not_disabled', $id );
 			}
 		}
-		if ( (int) get_site_option( self::LAST_EVENT ) < time() - 5 * MINUTE_IN_SECONDS ) {
-			update_site_option( self::LAST_EVENT, time() );
+		foreach ( $last as $network => $time ) {
+			if ( (int) get_network_option( $network, self::LAST_EVENT ) < $time ) {
+				update_network_option( $network, self::LAST_EVENT, $time );
+			}
 		}
 		return new \WP_REST_Response( null, $ok ? 204 : 500 ); // SendGrid retries on 500.
+	}
+
+	/**
+	 * When an event happened, never in the future.
+	 *
+	 * @param mixed $event Event.
+	 */
+	private static function event_time( mixed $event ): int {
+		$time = is_array( $event ) ? ( $event['timestamp'] ?? 0 ) : 0;
+		return is_numeric( $time ) ? min( time(), (int) $time ) : 0;
+	}
+
+	/**
+	 * Fixed explanation of an event.
+	 *
+	 * @param string               $status New status.
+	 * @param array<string, mixed> $event  Event.
+	 */
+	private static function explain( string $status, array $event ): string {
+		$class  = is_string( $event['bounce_classification'] ?? null ) ? $event['bounce_classification'] : '';
+		$reason = is_string( $event['reason'] ?? null ) ? $event['reason'] : '';
+		return match ( $status ) {
+			MailLog::DELAYED => 'The recipient server asked SendGrid to try later.',
+			MailLog::BOUNCED => self::BOUNCES[ $class ] ?? 'The recipient server refused it.',
+			MailLog::DROPPED => self::DROPS[ $reason ] ?? 'SendGrid did not send it.',
+			default          => '',
+		};
 	}
 }

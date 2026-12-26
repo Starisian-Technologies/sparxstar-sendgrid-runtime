@@ -68,7 +68,6 @@ final class Transport {
 			$response = $client->client->mail()->send()->post( $body );
 			return self::from_response(
 				(int) $response->statusCode(),
-				(string) $response->body(),
 				(array) $response->headers( true )
 			);
 		} catch ( \SendGrid\Exception\InvalidRequest $e ) {
@@ -82,10 +81,9 @@ final class Transport {
 	 * Interpret an HTTP response.
 	 *
 	 * @param int                  $status  HTTP status.
-	 * @param string               $body    Response body.
 	 * @param array<string, mixed> $headers Response headers.
 	 */
-	public static function from_response( int $status, string $body, array $headers ): SendResult {
+	public static function from_response( int $status, array $headers ): SendResult {
 		$headers = array_change_key_case( $headers );
 		if ( 202 === $status ) {
 			return new SendResult( true, http_code: 202, sendgrid_id: substr( trim( (string) ( $headers['x-message-id'] ?? '' ) ), 0, 191 ) );
@@ -100,17 +98,16 @@ final class Transport {
 			$status >= 500  => 'sendgrid_unavailable',
 			default         => 'unexpected_response',
 		};
-		$parsed = json_decode( $body, true );
-		$detail = is_array( $parsed ) && is_string( $parsed['errors'][0]['message'] ?? null ) ? $parsed['errors'][0]['message'] : '';
-		if ( '' === $detail ) {
-			$detail = match ( $code ) {
-				'api_key_rejected'     => 'SendGrid did not accept the API key.',
-				'message_too_large'    => 'The message is over the SendGrid size limit.',
-				'rate_limited'         => 'SendGrid asked this account to slow down.',
-				'sendgrid_unavailable' => 'SendGrid was temporarily unavailable.',
-				default                => 'SendGrid did not accept the message.',
-			};
-		}
+		// The response text can quote the message, so it is not kept.
+		$detail = match ( $code ) {
+			'request_rejected'              => 'SendGrid refused the message as invalid.',
+			'api_key_rejected'              => 'SendGrid did not accept the API key.',
+			'sender_or_permission_rejected' => 'SendGrid refused the sender address or the API key permissions. Check both in SendGrid.',
+			'message_too_large'             => 'The message is over the SendGrid size limit.',
+			'rate_limited'                  => 'SendGrid asked this account to slow down.',
+			'sendgrid_unavailable'          => 'SendGrid was temporarily unavailable.',
+			default                         => 'SendGrid did not accept the message.',
+		};
 		$wait = 429 === $status ? max( 0, (int) ( $headers['x-ratelimit-reset'] ?? 0 ) - time() ) : 0;
 
 		return new SendResult(
@@ -118,7 +115,7 @@ final class Transport {
 			in_array( $status, [ 408, 429, 500, 502, 503, 504 ], true ),
 			$status,
 			$code,
-			MailLog::safe_detail( $detail ),
+			$detail,
 			retry_after: min( $wait, HOUR_IN_SECONDS )
 		);
 	}

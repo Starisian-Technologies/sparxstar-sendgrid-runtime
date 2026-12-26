@@ -103,7 +103,10 @@ final class Mailer {
 	}
 
 	/**
-	 * Send queued messages that are due.
+	 * Send queued messages of the current network that are due.
+	 *
+	 * Each is sent in the context of the site it came from. Filters added by a
+	 * plugin that is active on that site only are not loaded here.
 	 *
 	 * @return int Messages attempted.
 	 */
@@ -116,6 +119,11 @@ final class Mailer {
 			if ( null === $item ) {
 				break;
 			}
+			$site = get_site( $item['blog_id'] );
+			if ( null === $site || '1' === $site->deleted || '1' === $site->archived || '1' === $site->spam ) {
+				$this->queue->give_up( (object) $item, 'site_unavailable', 'The site was deleted or turned off before the retry.' );
+				continue;
+			}
 			$body = json_decode( $item['json'], true );
 			$atts = [
 				'to'          => array_column( $body['personalizations'][0]['to'] ?? [], 'email' ),
@@ -125,8 +133,16 @@ final class Mailer {
 				'attachments' => [],
 				'embeds'      => [],
 			];
-			$this->attempt( $item['message_id'], $item['blog_id'], $item['json'], $item['attempts'] + 1, $atts );
 			++$count;
+			switch_to_blog( $item['blog_id'] );
+			try {
+				$this->attempt( $item['message_id'], $item['blog_id'], $item['json'], $item['attempts'] + 1, $atts );
+			} catch ( \Throwable ) {
+				// The result is recorded before any hook runs, so only the callback failed.
+				Diagnostics::record( 'error', 'hook_failed', 'callback_exception', $item['message_id'], [ 'blog_id' => $item['blog_id'] ] );
+			} finally {
+				restore_current_blog();
+			}
 		}
 		return $count;
 	}
@@ -144,25 +160,22 @@ final class Mailer {
 	private function attempt( string $message_id, int $blog_id, string $json, int $attempt, array $atts, string $note = '' ): bool {
 		$result = Transport::send( $json );
 
-		/**
-		 * Fires after each attempt.
-		 *
-		 * @param int $http_code HTTP status, 0 when there was no response.
-		 */
-		do_action( 'sparxstar_sendgrid/after_send', $result->http_code );
-
 		if ( $result->accepted ) {
 			$this->log->finish( $message_id, MailLog::ACCEPTED, $attempt, $result, $note );
 			if ( 1 < $attempt ) {
 				$this->queue->remove( $message_id );
 			}
+			self::announce( $result );
 			// Core action: this runtime replaces the wp_mail() code that fires it.
 			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
 			do_action( 'wp_mail_succeeded', self::mail_data( $atts ) );
 			return true;
 		}
 
-		if ( $result->retryable && $this->queue->push( $message_id, $blog_id, $json, $attempt, $result->retry_after ) ) {
+		$queued = $result->retryable && ( 1 === $attempt
+			? $this->queue->push( $message_id, $blog_id, $json, $result->retry_after )
+			: $this->queue->reschedule( $message_id, $attempt, $result->retry_after ) );
+		if ( $queued ) {
 			$this->log->finish( $message_id, MailLog::RETRYING, $attempt, $result );
 			Diagnostics::record(
 				'warning',
@@ -175,6 +188,7 @@ final class Mailer {
 					'attempts'  => $attempt,
 				]
 			);
+			self::announce( $result );
 			return true;
 		}
 
@@ -182,6 +196,20 @@ final class Mailer {
 			$this->queue->remove( $message_id );
 		}
 		return $this->failed( $message_id, $attempt, $result, $atts, $blog_id );
+	}
+
+	/**
+	 * Announce the result of an attempt.
+	 *
+	 * @param SendResult $result Result.
+	 */
+	private static function announce( SendResult $result ): void {
+		/**
+		 * Fires after each attempt.
+		 *
+		 * @param int $http_code HTTP status, 0 when there was no response.
+		 */
+		do_action( 'sparxstar_sendgrid/after_send', $result->http_code );
 	}
 
 	/**
@@ -206,6 +234,9 @@ final class Mailer {
 				'attempts'  => $attempts,
 			]
 		);
+		if ( 0 < $attempts ) {
+			self::announce( $result );
+		}
 		// Core action: this runtime replaces the wp_mail() code that fires it.
 		// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound
 		do_action( 'wp_mail_failed', new \WP_Error( 'wp_mail_failed', $result->error_code . ': ' . $result->detail, self::mail_data( $atts ) ) );

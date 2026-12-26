@@ -56,16 +56,33 @@ if ( ! defined( 'ABSPATH' ) ) {
 	}
 
 	if ( '' === $sparx_sendgrid_code ) {
-		require_once $sparx_sendgrid_main;
-		\Starisian\Sparxstar\SendGrid\SparxstarSendGridRuntime::sparx_sendgrid_get_instance();
-		return;
+		try {
+			require_once $sparx_sendgrid_main;
+			\Starisian\Sparxstar\SendGrid\SparxstarSendGridRuntime::sparx_sendgrid_get_instance();
+			return;
+		} catch ( \Throwable $sparx_sendgrid_error ) {
+			$sparx_sendgrid_code = 'bootstrap_exception';
+		}
 	}
 
 	// Emergency sink: the runtime and its diagnostics class are not available here.
-	// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
-	error_log(
-		'{"service":"sparxstar-sendgrid-runtime","component":"loader","severity":"critical",' .
-		'"event":"bootstrap_failed","outcome":"failure","code":"' . $sparx_sendgrid_code . '"}'
+	$sparx_sendgrid_report = static function ( string $event ) use ( $sparx_sendgrid_code ): void {
+		// phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_error_log
+		error_log(
+			'{"service":"sparxstar-sendgrid-runtime","component":"loader","severity":"critical",' .
+			'"event":"' . $event . '","outcome":"failure","code":"' . $sparx_sendgrid_code . '"}'
+		);
+	};
+	$sparx_sendgrid_report( 'bootstrap_failed' );
+
+	// Fail visibly: wp_mail() returns false instead of falling back to PHP mail.
+	add_filter(
+		'pre_wp_mail',
+		static function () use ( $sparx_sendgrid_report ): bool {
+			$sparx_sendgrid_report( 'mail_blocked' );
+			return false;
+		},
+		PHP_INT_MAX
 	);
 
 	add_action(
@@ -76,11 +93,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 			}
 			$message = 'php_version_unsupported' === $sparx_sendgrid_code
 				? __(
-					'SparxStar SendGrid Runtime needs PHP 8.3 or later. Email is not being sent through SendGrid.',
+					'No email can be sent: SparxStar SendGrid Runtime needs PHP 8.3 or later.',
 					'sparxstar-sendgrid-runtime'
 				)
 				: __(
-					'SparxStar SendGrid Runtime files are missing from mu-plugins. Email is not being sent through SendGrid.',
+					'No email can be sent: SparxStar SendGrid Runtime is incomplete or could not start. Reinstall it from its release ZIP.',
 					'sparxstar-sendgrid-runtime'
 				);
 			echo '<div class="notice notice-error"><p>' . esc_html( $message ) . '</p></div>';

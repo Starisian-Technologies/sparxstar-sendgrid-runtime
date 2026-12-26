@@ -27,7 +27,7 @@ declare(strict_types=1);
 namespace Starisian\Sparxstar\SendGrid;
 
 /**
- * Runs retries every minute and log pruning daily, on the main site only.
+ * Runs retries every minute and log pruning daily, on the main site of each network.
  */
 final class Schedule {
 
@@ -37,10 +37,11 @@ final class Schedule {
 	/**
 	 * Register the jobs.
 	 *
-	 * @param Mailer  $mailer Mailer.
-	 * @param MailLog $log    Mail log.
+	 * @param Mailer     $mailer Mailer.
+	 * @param MailLog    $log    Mail log.
+	 * @param RetryQueue $queue  Retry queue.
 	 */
-	public static function register( Mailer $mailer, MailLog $log ): void {
+	public static function register( Mailer $mailer, MailLog $log, RetryQueue $queue ): void {
 		add_filter(
 			'cron_schedules', // phpcs:ignore WordPress.WP.CronInterval.CronSchedulesInterval -- Each run is one indexed query when idle.
 			static function ( array $schedules ): array {
@@ -58,6 +59,7 @@ final class Schedule {
 			} 
 		);
 		add_action( self::PRUNE_HOOK, [ $log, 'prune' ] );
+		add_action( self::PRUNE_HOOK, [ $queue, 'prune' ] );
 		add_action(
 			'init',
 			static function (): void {

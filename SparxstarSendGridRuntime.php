@@ -82,7 +82,7 @@ final class SparxstarSendGridRuntime {
 			2
 		);
 
-		Schedule::register( $mailer, $log );
+		Schedule::register( $mailer, $log, $queue );
 		add_action( 'rest_api_init', [ $webhook, 'register_route' ] );
 		$admin->register();
 
