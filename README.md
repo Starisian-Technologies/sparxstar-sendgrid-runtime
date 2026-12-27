@@ -59,7 +59,7 @@ With more than one network in an installation, each has its own log, retries, wa
 | Transactional: everything else | Off | Respected |
 | Marketing | As set in SendGrid | Respected |
 
-WordPress's own account emails are recognised automatically, by their recipient and their activation link, or for the welcome emails by the exact message WordPress builds. A type set in the header always wins. Other mail sent at the same moment is not affected. Other code sets the type with a header:
+WordPress account emails are recognised automatically. For activation emails, the runtime checks the recipient and activation key. For welcome emails, it checks the recipient, subject and complete message. These checks preserve an explicit mail type header. Other code can set the type with a header:
 
 ```php
 wp_mail( $to, $subject, $message, [ 'X-Sparxstar-Mail-Type: marketing' ] );
