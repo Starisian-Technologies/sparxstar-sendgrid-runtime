@@ -61,7 +61,7 @@ final class MailType {
 	 * Each gives the position of the arguments that identify that message: the
 	 * recipient (an address, a user ID, or an array with 'newemail') and the
 	 * secret in its link (a key, or an array with 'hash'). The welcome messages
-	 * have no such link, so they are recognised by their complete text.
+	 * have no such link: see WELCOME_SUBJECTS.
 	 */
 	private const TEXT_FILTERS = [
 		'new_user_email_content'              => [ 1, 1 ],
@@ -73,15 +73,29 @@ final class MailType {
 		'update_welcome_user_email'           => [ 1, null ],
 	];
 
+	/**
+	 * Core filters for the subject of the welcome messages. Core sends the message
+	 * straight after them, so only the next message can be the welcome message.
+	 */
+	private const WELCOME_SUBJECTS = [ 'update_welcome_subject', 'update_welcome_user_subject' ];
+
 	private const MAX_PENDING = 10;
 
 	/**
 	 * Account messages whose text was filtered, newest last. A message must have
-	 * this recipient, and contain the secret or have exactly the hashed text.
+	 * this recipient, and contain the secret or be the welcome message with exactly
+	 * the hashed text.
 	 *
 	 * @var array<int, array{to: string, secret: string, hash: string}>
 	 */
 	private array $pending = [];
+
+	/**
+	 * Subject of the welcome message that core sends next.
+	 *
+	 * @var string|null
+	 */
+	private ?string $welcome_subject = null;
 
 	/**
 	 * Listen for the core filters that identify account mail.
@@ -92,6 +106,9 @@ final class MailType {
 		}
 		foreach ( self::TEXT_FILTERS as $hook => $positions ) {
 			add_filter( $hook, fn( mixed ...$args ): mixed => $this->expect( $positions, $args ), PHP_INT_MAX, 8 );
+		}
+		foreach ( self::WELCOME_SUBJECTS as $hook ) {
+			add_filter( $hook, [ $this, 'expect_welcome' ], PHP_INT_MAX );
 		}
 		// First, before a template changes the text.
 		add_filter( 'wp_mail', [ $this, 'mark_expected' ], PHP_INT_MIN );
@@ -147,6 +164,16 @@ final class MailType {
 	}
 
 	/**
+	 * Remember that core sends a welcome message next.
+	 *
+	 * @param mixed $subject Subject, returned unchanged.
+	 */
+	public function expect_welcome( mixed $subject ): mixed {
+		$this->welcome_subject = is_string( $subject ) ? wp_specialchars_decode( $subject ) : null;
+		return $subject;
+	}
+
+	/**
 	 * Text of a welcome message as core will send it.
 	 *
 	 * The site welcome is complete when it is filtered. In the user welcome, core
@@ -185,20 +212,43 @@ final class MailType {
 	 * @param mixed $atts Arguments of wp_mail().
 	 */
 	public function mark_expected( mixed $atts ): mixed {
+		$subject               = $this->welcome_subject;
+		$this->welcome_subject = null;
+
 		$to   = is_array( $atts ) ? ( $atts['to'] ?? null ) : null;
 		$text = is_array( $atts ) ? ( $atts['message'] ?? null ) : null;
-		if ( ! is_string( $to ) || ! is_string( $text ) ) {
+		if ( ! is_string( $to ) || ! is_string( $text ) || null !== self::declared( $atts ) ) {
 			return $atts;
 		}
-		foreach ( $this->pending as $expected ) {
-			if (
-				MailLog::normalise( $to ) === $expected['to']
-				&& ( '' !== $expected['secret'] ? str_contains( $text, $expected['secret'] ) : self::hash( $text ) === $expected['hash'] )
-			) {
+		$is_welcome = null !== $subject && ( $atts['subject'] ?? null ) === $subject;
+		foreach ( $this->pending as $i => $expected ) {
+			if ( MailLog::normalise( $to ) !== $expected['to'] ) {
+				continue;
+			}
+			if ( '' !== $expected['secret'] && str_contains( $text, $expected['secret'] ) ) {
+				return $this->mark_message( $atts );
+			}
+			if ( $is_welcome && self::hash( $text ) === $expected['hash'] ) {
+				unset( $this->pending[ $i ] );
 				return $this->mark_message( $atts );
 			}
 		}
 		return $atts;
+	}
+
+	/**
+	 * Type that a message declares in its headers.
+	 *
+	 * @param array<string, mixed> $atts Arguments of wp_mail().
+	 */
+	private static function declared( array $atts ): ?string {
+		$type = null;
+		foreach ( MessageBuilder::header_lines( $atts['headers'] ?? '' ) as [ $name, $value ] ) {
+			if ( 0 === strcasecmp( $name, self::HEADER ) ) {
+				$type = strtolower( $value );
+			}
+		}
+		return $type;
 	}
 
 	/**
@@ -207,13 +257,7 @@ final class MailType {
 	 * @param array<string, mixed> $atts Arguments of wp_mail().
 	 */
 	public function resolve( array $atts ): string {
-		$type = self::TRANSACTIONAL;
-
-		foreach ( MessageBuilder::header_lines( $atts['headers'] ?? '' ) as [ $name, $value ] ) {
-			if ( 0 === strcasecmp( $name, self::HEADER ) ) {
-				$type = strtolower( $value );
-			}
-		}
+		$type = self::declared( $atts ) ?? self::TRANSACTIONAL;
 
 		try {
 			/**

@@ -985,7 +985,43 @@ final class RuntimeTest extends \WP_UnitTestCase {
         );
 		wpmu_welcome_user_notification( $user, 'pass-SENTINEL' );
 		wp_mail( 'member@example.com', 'S', 'Ordinary' );
+		if ( 'Hello USERNAME' === $template ) {
+			wp_mail( 'member@example.com', 'Weekly offers', 'Hello member', [ 'X-Sparxstar-Mail-Type: marketing' ] );
+			wp_mail( 'member@example.com', 'Weekly offers', 'Hello member' );
+			wp_mail( 'member@example.com', $this->requests()[1]['body']['subject'], 'Hello member' );
+		}
 		$this->assertSame( [ 'member@example.com' ], $this->bypassing() );
 		$this->assertTrue( $this->requests()[1]['body']['mail_settings']['bypass_unsubscribe_management']['enable'] );
+	}
+
+	public function test_a_declared_type_is_never_replaced(): void {
+		add_filter(
+            'wpmu_signup_user_notification_subject',
+            static function ( string $subject ): string {
+			wp_mail( 'new@example.com', 'Offer', 'key=abc123', 'X-Sparxstar-Mail-Type: marketing' );
+			return $subject;
+            } 
+        );
+		wpmu_signup_user_notification( 'newbie', 'new@example.com', 'abc123' );
+		$this->assertSame( [ 'new@example.com' ], $this->bypassing() );
+		$this->assertTrue( $this->requests()[1]['body']['mail_settings']['bypass_unsubscribe_management']['enable'] );
+	}
+
+	public function test_a_welcome_message_is_recognised_inside_another_one(): void {
+		$outer = self::factory()->user->create( [ 'user_email' => 'outer@example.com' ] );
+		$inner = self::factory()->user->create( [ 'user_email' => 'inner@example.com' ] );
+		$done  = false;
+		add_filter(
+            'update_welcome_subject',
+            static function ( string $subject ) use ( &$done, $inner ): string {
+			if ( ! $done ) {
+					$done = true;
+					wpmu_welcome_notification( get_current_blog_id(), $inner, 'pw', 'Inner &amp; more' );
+			}
+			return $subject;
+            } 
+        );
+		wpmu_welcome_notification( get_current_blog_id(), $outer, 'pw', 'Outer &amp; more' );
+		$this->assertSame( [ 'inner@example.com', 'outer@example.com' ], $this->bypassing() );
 	}
 }
