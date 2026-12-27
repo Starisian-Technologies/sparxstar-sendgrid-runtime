@@ -30,6 +30,7 @@ use Starisian\Sparxstar\SendGrid\AdminPage;
 use Starisian\Sparxstar\SendGrid\EventWebhook;
 use Starisian\Sparxstar\SendGrid\Mailer;
 use Starisian\Sparxstar\SendGrid\MailLog;
+use Starisian\Sparxstar\SendGrid\MailType;
 use Starisian\Sparxstar\SendGrid\MessageBuilder;
 use Starisian\Sparxstar\SendGrid\RetryQueue;
 use Starisian\Sparxstar\SendGrid\Schema;
@@ -869,8 +870,10 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		foreach ( [ 'update_welcome_subject', 'update_welcome_user_subject' ] as $hook ) {
 			add_filter(
                 $hook,
-                static function ( string $subject ): string {
-				wp_mail( 'nested@example.com', 'S', 'B' );
+                function ( string $subject ): string {
+				$before = $this->bypassing();
+				wp_mail( 'member@example.com', 'Billing', 'Hello from billing' );
+				$this->assertSame( $before, $this->bypassing() );
 				return $subject;
                 } 
             );
@@ -953,5 +956,36 @@ final class RuntimeTest extends \WP_UnitTestCase {
 		$body = $this->requests()[0]['body'];
 		$this->assertSame( 'ops@example.com', $body['reply_to']['email'] ?? $body['reply_to_list'][0]['email'] ?? null );
 		$this->assertStringContainsString( 'unsubscribe?a=1', stripslashes( json_encode( $body ) ) );
+	}
+
+	/** @return array<string, array<int, string>> */
+	public static function welcome_templates(): array {
+		return [
+			'only a link'     => [ 'LOGINLINK' ],
+			'only a greeting' => [ 'Hello USERNAME' ],
+			'everything'      => [ "USERNAME PASSWORD\nLOGINLINK SITE_NAME" ],
+		];
+	}
+
+	#[\PHPUnit\Framework\Attributes\DataProvider( 'welcome_templates' )]
+	public function test_a_short_welcome_template_marks_only_the_welcome_message( string $template ): void {
+		update_site_option( 'welcome_user_email', $template );
+		$user = self::factory()->user->create( [ 'user_login' => 'member', 'user_email' => 'member@example.com' ] );
+		add_filter(
+            'update_welcome_user_subject',
+            function ( string $subject ): string {
+			wp_mail( 'member@example.com', 'Billing', 'Hello member, your invoice: ' . wp_login_url() );
+			$this->assertSame( [], $this->bypassing() );
+			$pending = ( new \ReflectionProperty( MailType::class, 'pending' ) );
+			foreach ( $GLOBALS['wp_filter']['wp_mail']->callbacks[ PHP_INT_MIN ] as $callback ) {
+					$this->assertStringNotContainsString( 'pass-SENTINEL', json_encode( $pending->getValue( $callback['function'][0] ) ) );
+			}
+			return $subject;
+            } 
+        );
+		wpmu_welcome_user_notification( $user, 'pass-SENTINEL' );
+		wp_mail( 'member@example.com', 'S', 'Ordinary' );
+		$this->assertSame( [ 'member@example.com' ], $this->bypassing() );
+		$this->assertTrue( $this->requests()[1]['body']['mail_settings']['bypass_unsubscribe_management']['enable'] );
 	}
 }
