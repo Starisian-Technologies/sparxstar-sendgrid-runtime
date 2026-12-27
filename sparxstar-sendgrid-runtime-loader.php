@@ -28,7 +28,7 @@
  * Plugin Name:       SparxStar SendGrid Runtime
  * Description:       Sends all WordPress multisite email through the SendGrid API and records every result.
  * x-release-please-start-version
- * Version:           0.8.0
+ * Version:           0.9.0
  * x-release-please-end
  * Requires PHP:      8.3
  * Requires at least: 6.8

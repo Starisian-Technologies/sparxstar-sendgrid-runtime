@@ -38,7 +38,7 @@ final class SparxstarSendGridRuntime {
 	/**
 	 * Runtime version. Updated by release-please only.
 	 */
-	public const VERSION = '0.8.0'; // x-release-please-version.
+	public const VERSION = '0.9.0'; // x-release-please-version.
 
 	/**
 	 * Single instance.
