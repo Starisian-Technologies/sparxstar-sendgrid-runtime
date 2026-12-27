@@ -12,10 +12,6 @@
     <!-- Exclude built assets if any -->
     <exclude-pattern>/build/</exclude-pattern>
 
-    <!-- Ignore filename class convention for main runtime file -->
-    <rule ref="WordPress.Files.FileName">
-        <exclude-pattern>sparxstar-sendgrid-runtime.php</exclude-pattern>
-    </rule>
 
     <!-- CLI Output Settings -->
     <arg name="colors"/>
@@ -33,10 +29,18 @@
         <!-- Allow short array syntax [] instead of array() (Modern PHP) -->
         <exclude name="Generic.Arrays.DisallowShortArraySyntax"/>
         <exclude name="Universal.Arrays.DisallowShortArraySyntax"/>
+        <!-- Classes load by PSR-4, so file names match class names. -->
+        <exclude name="WordPress.Files.FileName"/>
     </rule>
 
-    <rule ref="WordPress-Docs"/>
-    <!-- <rule ref="WordPress-VIP-Go"/> -->
+    <rule ref="WordPress-Docs">
+        <!-- The required license header comes first, so these read the wrong comment. -->
+        <exclude name="Squiz.Commenting.FileComment.MissingPackageTag"/>
+        <exclude name="Squiz.Commenting.FileComment.SpacingAfterComment"/>
+        <!-- PHPDoc generics are checked by PHPStan. -->
+        <exclude name="Squiz.Commenting.FunctionComment.IncorrectTypeHint"/>
+    </rule>
+    <rule ref="WordPressVIPMinimum"/>
 
 
     <!-- 3. PSR Rules (That don't break WordPress) -->

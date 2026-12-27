@@ -1,0 +1,64 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    uses: Starisian-Technologies/sparxstar-code-conformance/.github/workflows/changed-paths.yml@v3.0.1
+    permissions:
+      contents: read
+    with:
+      filters: '{"runtime": ["*.php", "src/**", "tests/**", "scripts/**", "composer.*", "ph*.*", ".github/workflows/tests.yml"]}'
+
+  multisite:
+    name: WordPress multisite
+    needs: changes
+    if: fromJSON(needs.changes.outputs.matches).runtime
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      db:
+        image: mariadb:10.11
+        env:
+          MARIADB_ROOT_PASSWORD: root
+          MARIADB_DATABASE: wptest
+          MARIADB_USER: wp
+          MARIADB_PASSWORD: wp
+        ports: ['3306:3306']
+        options: --health-cmd="healthcheck.sh --connect --innodb_initialized" --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@44454db4f0199b8b9685a5d763dc37cbf79108e1
+        with:
+          php-version: '8.3'
+          extensions: gmp, mysqli, sodium
+          coverage: none
+          tools: composer
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/composer/files
+          key: composer-${{ runner.os }}-${{ hashFiles('composer.lock') }}
+          restore-keys: composer-${{ runner.os }}-
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - name: Download the WordPress version that matches the test library
+        run: |
+          set -euo pipefail
+          version="$(composer show wp-phpunit/wp-phpunit --format=json | jq -r '.versions[0]')"
+          mkdir -p build
+          curl -fsSL "https://wordpress.org/wordpress-${version%.0}.tar.gz" | tar -xz -C build
+      - run: composer lint -- --warning-severity=0
+      - run: composer analyze
+      - run: composer test
+      - run: scripts/build-release.sh

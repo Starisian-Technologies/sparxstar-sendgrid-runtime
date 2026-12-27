@@ -1,286 +1,109 @@
-
 <img width="1280" height="640" alt="sparxstar-sendgrid-runtime" src="https://github.com/user-attachments/assets/07ffd676-0cc0-4f8c-b807-4aefb7f5a350" />
 
-SPARXSTAR SendGrid Runtime
-===============================
+# SPARXSTAR SendGrid Runtime
 
-**Infrastructure-level SPARXSTAR SendGrid Runtime for WordPress multisite email transport via the SendGrid API**
+A must-use plugin that sends all email from a WordPress multisite network through the SendGrid Web API and records what happened to each one.
 
-* * * * *
+[![CodeQL](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/github-code-scanning/codeql) [![Tests](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/tests.yml/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/tests.yml)
 
-Overview
---------
+- Installation and server setup: [DEPLOY.md](DEPLOY.md)
+- Personal data held: [docs/data-inventory.md](docs/data-inventory.md)
 
-**SPARXSTAR SendGrid Runtime** is a **network-wide MU-plugin** that provides a deterministic, SendGrid-backed email transport layer for WordPress multisite environments using the official SendGrid mail PHP SDK.
+## Sender
 
-It is designed as **shared infrastructure**, not a product, and is always loaded when present.
+Each subsite sends from its own **Administration Email Address** (Settings → General), with its Site Title as the name. Plugins cannot choose a different From. If one sets a `From` header, that address becomes the Reply-To, unless the plugin also sets a Reply-To.
 
-This runtime safely intercepts `wp_mail()` and routes email delivery through the SendGrid API while preserving WordPress compatibility and fallback behavior.
+SendGrid only accepts mail from a [verified sender or authenticated domain](https://www.twilio.com/docs/sendgrid/for-developers/sending-email/sender-identity), so each subsite's address must be covered. Network Admin → Sparxstar Mail lists every sender.
 
-[![CodeQL](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/github-code-scanning/codeql)  [![Copilot code review](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/copilot-pull-request-reviewer/copilot-pull-request-reviewer/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/copilot-pull-request-reviewer/copilot-pull-request-reviewer)  [![Copilot coding agent](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/copilot-swe-agent/copilot/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/copilot-swe-agent/copilot)  [![Release](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/release.yml/badge.svg)](https://github.com/Starisian-Technologies/sparxstar-sendgrid-runtime/actions/workflows/release.yml)
+## Checking whether an email was sent
 
-* * * * *
+Go to **Network Admin → Sparxstar Mail** and search for the recipient's exact address.
 
-Design Goals
-------------
+| Status | Meaning |
+| --- | --- |
+| Sending | The send started and has no result yet. If it stays here, the request was interrupted. |
+| Accepted by SendGrid | SendGrid has it. Delivery is not confirmed. |
+| Will retry | A temporary problem. Another attempt is scheduled. |
+| Failed | It was not sent, or the outcome is unknown. The reason is shown. |
+| Delayed by recipient server | SendGrid is still trying. |
+| Delivered | The recipient's mail server accepted it. It can still be in a spam folder. |
+| Bounced | The recipient's mail server refused it. |
+| Dropped by SendGrid | SendGrid did not try, for example because the address bounced before. |
 
-- Deterministic, network-wide email delivery
+Delayed, Delivered, Bounced and Dropped need [delivery reports](DEPLOY.md#4-turn-on-delivery-reports).
 
-- No SMTP configuration
+Entries are kept for 30 days. The log shows masked addresses (`j***@example.com`) and never stores subjects, message text, or text written by SendGrid or a mail server. Reasons are fixed explanations. For the original server response, look up the message in SendGrid.
 
-- No plugin activation lifecycle
+## Retries
 
-- Safe interception of `wp_mail()`
+| Problem | Retried? |
+| --- | --- |
+| Could not connect to SendGrid | Yes |
+| HTTP 408, 429, 500, 502, 503, 504 | Yes. After a 429, not before the time SendGrid gives. If that is more than 24 hours after the email was first sent, it is marked Failed. |
+| HTTP 400, 401, 403, 413 | No. The same message would be refused again. |
+| Connection lost after the message was handed over | No. It may have been sent, and a retry could send it twice. |
 
-- Composer-optional dependency loading
+There are up to five attempts, about 1, 5, 15 and 60 minutes apart. While a message waits, its full content is stored encrypted, then deleted once it is sent or given up on. `wp_mail()` returns `true` when a retry is scheduled.
 
-- Multisite-first architecture
+A retry runs in the context of the subsite that sent the message. If that site has been deleted, archived, marked as spam or moved to another network, the message is marked Failed instead.
 
-- Minimal surface area and predictable behavior
+## Several networks
 
-* * * * *
+With more than one network in an installation, each has its own log, retries, warnings and Network Admin page. Administrators of one network cannot see or send from another. One webhook can serve all of them: each report is recorded on the network that sent the message.
 
-Key Features
-------------
+## Tracking and unsubscribes
 
-- Intercepts `wp_mail()` using `pre_wp_mail` (best practice)
+| Type | Open, click and Google Analytics tracking, unsubscribe footer | Global unsubscribes |
+| --- | --- | --- |
+| Account: password reset, activation, address or password change | Off | Skipped |
+| Transactional: everything else | Off | Respected |
+| Marketing | As set in SendGrid | Respected |
 
-- Sends mail via SendGrid REST API (no SMTP)
-
-- Optional Composer autoload support
-
-- Network admin health diagnostics
-
-- CC-TLD-aware sender domain resolution
-
-- Full attachment support (local files & dynamic content)
-
-- Filterable sender identity
-
-- WP-CLI test command
-
-- Zero database writes
-
-- Zero background processes
-
-* * * * *
-
-Requirements
-------------
-
-| Component     | Requirement            |
-|--------------|------------------------|
-| WordPress    | 6.8+                   |
-| PHP          | 8.2+                   |
-| Environment  | Multisite recommended  |
-| SendGrid API | Required               |
-
-* * * * *
-
-Installation
-------------
-
-### Via Composer (Recommended)
-
-```bash
-composer require starisian/sparxstar-sendgrid-runtime
-```
-
-### Manual Installation
-
-This runtime **must be installed as an MU-plugin**.
-
-1. Clone or unzip this repository into `wp-content/mu-plugins/sparxstar-sendgrid-runtime/`.
-2. Move `sparxstar-sendgrid-runtime-loader.php` from that directory to `wp-content/mu-plugins/`.
-
-No activation step is required or supported.
-
-* * * * *
-
-Configuration
--------------
-
-### SendGrid API Key
-
-The SendGrid API key **must** be provided via a WordPress constant in `wp-config.php`:
+WordPress account emails are recognised automatically. For activation emails, the runtime checks the recipient and activation key. For welcome emails, it checks the recipient, subject and complete message. These checks preserve an explicit mail type header. Other code can set the type with a header:
 
 ```php
-define( 'SPARXSTAR_SENDGRID_API_KEY', 'your_api_key_here' );
+wp_mail( $to, $subject, $message, [ 'X-Sparxstar-Mail-Type: marketing' ] );
 ```
 
-This runtime does **not** support storing credentials in the database by design.
+SendGrid's documentation does not say whether these settings override the ones in the SendGrid account. If a delivery report shows that an account email was tracked, Network Admin shows a warning.
 
-* * * * *
+## Hooks
 
-Runtime Behavior
-----------------
+| Hook | Purpose |
+| --- | --- |
+| `sparxstar_sendgrid/api_key` | Supply the API key from somewhere other than `wp-config.php` |
+| `sparxstar_sendgrid/from_email`, `sparxstar_sendgrid/from_name` | Change the sender of the current subsite |
+| `sparxstar_sendgrid/mail_type` | Set the mail type |
+| `sparxstar_sendgrid/client_options` | Options for the SendGrid client, for example `host` for a regional API |
+| `sparxstar_sendgrid/before_send`, `sparxstar_sendgrid/after_send` | Before and after an attempt |
+| `sparxstar_sendgrid/diagnostic` | Every diagnostic record |
+| `wp_mail_succeeded`, `wp_mail_failed` | Core actions, fired as WordPress does |
 
-### Mail Interception
+Add filters from a must-use or network-active plugin. Retries do not load plugins that are active on one subsite only.
 
-- Hooks into `pre_wp_mail`
+If a configuration filter throws, the email fails with `configuration_error`. If any other callback throws, that is recorded and the email is not affected.
 
-- Validates recipients, subject, and message
+`wp_mail_from`, `wp_mail_from_name` and `phpmailer_init` have no effect. Messages with a `multipart/*` content type fail with `content_type_unsupported`.
 
-- Falls back to native WordPress mail if input is malformed
+## WP-CLI
 
-- Sends via SendGrid only when all conditions are met
+```bash
+wp sparxstar sendgrid test you@example.com --url=<subsite>
+wp sparxstar sendgrid log --email=person@example.com
+wp sparxstar sendgrid log --status=failed
+wp sparxstar sendgrid process-queue
+```
 
-### Sender Resolution
+## Development
 
-The sender email defaults to:
+```bash
+composer install
+composer lint
+composer analyze
+composer test            # needs MariaDB or MySQL and WordPress; see tests/wp-tests-config.php
+scripts/build-release.sh # builds build/sparxstar-sendgrid-runtime.zip
+```
 
-`support@{resolved-domain}`
+## License
 
-Domain resolution is:
-
-- CC-TLD aware (`.com.gm`, `.co.za`, `.co.uk`, etc.)
-
-- Reduced to registrable base domain
-
-- Falls back to `sparxstar.com`
-
-* * * * *
-
-Filters
--------
-
-### Override From Email
-
-`add_filter('sparxstar_sendgrid/from_email', function ($email) {
-    return 'noreply@example.com';
-});`
-
-### Override From Name
-
-`add_filter('sparxstar_sendgrid/from_name', function ($name) {
-    return 'My Network';
-});`
-
-* * * * *
-
-Actions
--------
-
-### Before Send
-
-`do_action('sparxstar_sendgrid/before_send', $recipients, $subject);`
-
-### After Send
-
-`do_action('sparxstar_sendgrid/after_send', $status_code);`
-
-* * * * *
-
-Network Admin Health Page
--------------------------
-
-Available under:
-
-`Network Admin → Sparxstar Mail`
-
-Displays:
-
-- API key presence
-
-- Resolved sender domain
-
-- Active sender identity
-
-No configuration is performed in the UI.
-
-* * * * *
-
-WP-CLI
-------
-
-### Test Email
-
-`wp sparxstar sendgrid test you@example.com`
-
-Outputs success or failure and sends a test email through SendGrid.
-
-* * * * *
-
-Logging
--------
-
-All runtime issues are logged via `error_log()` with consistent prefixes:
-
-`[SPARXSTAR SendGrid WARN]
-[SPARXSTAR SendGrid ERROR]`
-
-No logs are stored in the database.
-
-* * * * *
-
-Development
------------
-
-This project adheres to strict coding standards (WordPress Extra + PSR compatible rules).
-
-### Available Commands
-
-- **Lint Code**: `composer run lint`
-- **Auto-fix Code**: `composer run fix` (Fixes indentation, spacing, array syntax)
-- **Static Analysis**: `composer run analyze` (PHPStan)
-
-The codebase is strictly typed and verified against PHP 8.2+ compatibility.
-
-* * * * *
-
-What This Plugin Is Not
------------------------
-
-- ❌ A marketing email tool
-
-- ❌ A UI-based mail manager
-
-- ❌ An SMTP replacement plugin
-
-- ❌ A per-site configuration plugin
-
-- ❌ A standalone product
-
-This is **infrastructure**.
-
-* * * * *
-
-Security Model
---------------
-
-- Credentials loaded only from environment
-
-- No credential storage
-
-- No database writes
-
-- No background jobs
-
-- No cron usage
-
-* * * * *
-
-License
--------
-
-MIT License\
-Copyright © 2025--2026 Starisian Technologies.
-
-SPARXSTAR and Starisian Technologies are trademarks of Starisian Technologies
-SendGrid is a trademark of Twillio. SPARXSTAR is in no way affiliated with SendGrid or Twillio.
-
-* * * * *
-
-Related Infrastructure
-----------------------
-
-- SPARXSTAR 2FA Enforcement
-
-* * * * *
-
-Maintainer
-----------
-
-**Starisian Technologies**\
-Support: <support@starisian.com>\
-Website: <https://starisian.com>
+Proprietary. See [LICENSE.md](LICENSE.md). SendGrid is a trademark of Twilio Inc. SPARXSTAR is not affiliated with Twilio.

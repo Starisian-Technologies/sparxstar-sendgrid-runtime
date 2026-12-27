@@ -1,113 +1,199 @@
+# From the Code Conformance caller template release.yml, with a job that builds the plugin ZIP.
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing authorized release tag
+        required: true
+        type: string
+      sha:
+        description: Verified full commit SHA of that tag
+        required: true
+        type: string
+      original_run_id:
+        description: Original release build run ID, or 0 when this run rebuilds assets or has none
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  queue: max
 
 jobs:
-  build-release:
+  prepare:
+    if: github.event_name == 'push'
+    uses: Starisian-Technologies/sparxstar-code-conformance/.github/workflows/semver-release.yml@v3.0.1
+    with:
+      app_client_id: ${{ vars.CONTRACT_SYNC_CLIENT_ID }}
+    secrets:
+      app_private_key: ${{ secrets.CONTRACT_SYNC_PRIVATE_KEY }}
+
+  package:
+    needs: [prepare]
+    if: needs.prepare.outputs.release_created == 'true'
     runs-on: ubuntu-latest
-
+    timeout-minutes: 10
     permissions:
-      contents: write
-
+      contents: read
     env:
-      PLUGIN_SLUG: sparxstar-sendgrid-runtime
-
+      TAG: ${{ needs.prepare.outputs.tag_name }}
+      SHA: ${{ needs.prepare.outputs.sha }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Extract version from tag
-        id: version
-        run: |
-          VERSION=${GITHUB_REF#refs/tags/v}
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-
-      - name: Set up PHP
-        # uses: shivammathur/setup-php@v2
-        uses: shivammathur/setup-php@44454db4f0199b8b9685a5d763dc37cbf79108e1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          php-version: '8.2'
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - name: Verify the tag points to the release commit
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+      - uses: shivammathur/setup-php@44454db4f0199b8b9685a5d763dc37cbf79108e1
+        with:
+          php-version: '8.3'
+          extensions: gmp
           tools: composer
-
-      - name: Install Composer dependencies (if present)
+      - name: Build the ZIP and its provenance
         run: |
-          if [ -f composer.json ]; then
-            composer install --no-dev --optimize-autoloader --prefer-dist --no-interaction
-          else
-            echo "No composer.json found — skipping Composer install"
-          fi
-
-      - name: Prepare release directory
-        run: |
-          RELEASE_DIR="${PLUGIN_SLUG}"
-
-          mkdir -p "${RELEASE_DIR}"
-
-          rsync -av \
-            --exclude='.git' \
-            --exclude='.github' \
-            --exclude='tests' \
-            --exclude='docs' \
-            --exclude='.gitignore' \
-            --exclude='.gitattributes' \
-            --exclude='phpunit.xml*' \
-            --exclude='phpcs.xml*' \
-            --exclude='.editorconfig' \
-            --exclude='node_modules' \
-            --exclude='package*.json' \
-            --exclude='webpack.config.js' \
-            --exclude="${RELEASE_DIR}" \
-            ./ "${RELEASE_DIR}/"
-
-          echo "Release directory prepared"
-
-      - name: Ensure LICENSE is included
-        run: |
-          if [ -f "LICENSE" ]; then
-            cp LICENSE "${PLUGIN_SLUG}/LICENSE"
-          elif [ -f "LICENSE.txt" ]; then
-            cp LICENSE.txt "${PLUGIN_SLUG}/LICENSE"
-          else
-            echo "Warning: LICENSE file not found"
-          fi
-
-      - name: Create release ZIP
-        run: |
-          ZIP_FILE="${PLUGIN_SLUG}.zip"
-          cd "${PLUGIN_SLUG}" && zip -r "../${ZIP_FILE}" . && cd ..
-          ls -lh "${ZIP_FILE}"
-
-      - name: Generate SHA256 checksum
-        id: checksum
-        run: |
-          ZIP_FILE="${PLUGIN_SLUG}.zip"
-          sha256sum "${ZIP_FILE}" > "${ZIP_FILE}.sha256"
-          CHECKSUM=$(awk '{print $1}' "${ZIP_FILE}.sha256")
-          echo "checksum=$CHECKSUM" >> $GITHUB_OUTPUT
-          cat "${ZIP_FILE}.sha256"
-
-      - name: Create GitHub Release and Upload Assets
-        # uses: softprops/action-gh-release@v2
-        uses: softprops/action-gh-release@a06a81a03ee405af7f2048a818ed3f03bbf83c7b
+          set -euo pipefail
+          scripts/build-release.sh
+          zip=sparxstar-sendgrid-runtime.zip
+          ( cd build && sha256sum "$zip" > "$zip.sha256" )
+          for asset in "$zip" "$zip.sha256"; do
+            mkdir -p "out/$asset.d"
+            cp "build/$asset" "out/$asset.d/$asset"
+            digest="sha256:$(sha256sum "build/$asset" | cut -d' ' -f1)"
+            jq -n --arg asset "$asset" --arg tag "$TAG" --arg sha "$SHA" --arg digest "$digest" \
+              '{asset: $asset, tag: $tag, sha: $sha, digest: $digest}' > "out/$asset.d/provenance.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: Release ${{ steps.version.outputs.tag }}
-          draft: false
-          prerelease: false
-          body: |
-            **SparxStar SendGrid Runtime**
+          name: release-asset-sparxstar-sendgrid-runtime.zip
+          path: out/sparxstar-sendgrid-runtime.zip.d/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-asset-sparxstar-sendgrid-runtime.zip.sha256
+          path: out/sparxstar-sendgrid-runtime.zip.sha256.d/
+          if-no-files-found: error
 
-            Infrastructure-level SPARXSSTAR MU-plugin for WordPress multisite email transport via the SendGrid API.
+  finalize:
+    needs: [prepare, package]
+    if: needs.prepare.outputs.release_created == 'true'
+    uses: Starisian-Technologies/sparxstar-code-conformance/.github/workflows/semver-release-finalize.yml@v3.0.1
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    with:
+      tag: ${{ needs.prepare.outputs.tag_name }}
+      version: ${{ needs.prepare.outputs.version }}
+      sha: ${{ needs.prepare.outputs.sha }}
+      expected-assets: '["sparxstar-sendgrid-runtime.zip","sparxstar-sendgrid-runtime.zip.sha256"]'
+      expected-images: '[]'
+      expected-packages: '[]'
+      artifact-run-id: ${{ github.run_id }}
+      app_client_id: ${{ vars.CONTRACT_SYNC_CLIENT_ID }}
+    secrets:
+      app_private_key: ${{ secrets.CONTRACT_SYNC_PRIVATE_KEY }}
 
-            **SHA256 Checksum**
-            ```
-            ${{ steps.checksum.outputs.checksum }}
-            ```
-          files: |
-            ${{ env.PLUGIN_SLUG }}.zip
-            ${{ env.PLUGIN_SLUG }}.zip.sha256
+  recovery-inputs:
+    if: github.event_name == 'workflow_dispatch' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.inputs.outputs.version }}
+      run-id: ${{ steps.inputs.outputs.run-id }}
+    steps:
+      - name: Validate recovery inputs
+        id: inputs
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+          OLD_RUN: ${{ inputs.original_run_id }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$OLD_RUN" =~ ^[0-9]+$ ]]
+          [[ "$OLD_RUN" != 0 ]] || OLD_RUN="$GITHUB_RUN_ID"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "run-id=$OLD_RUN" >> "$GITHUB_OUTPUT"
+
+  # Rebuild the assets when the original run's copies have expired (original_run_id 0).
+  package-recovery:
+    needs: [recovery-inputs]
+    if: inputs.original_run_id == '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      SHA: ${{ inputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - name: Verify the tag points to the release commit
+        run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "refs/tags/$TAG:refs/tags/$TAG"
+          [[ "$(git rev-parse "refs/tags/$TAG^{commit}")" == "$SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+      - uses: shivammathur/setup-php@44454db4f0199b8b9685a5d763dc37cbf79108e1
+        with:
+          php-version: '8.3'
+          extensions: gmp
+          tools: composer
+      - name: Build the ZIP and its provenance
+        run: |
+          set -euo pipefail
+          scripts/build-release.sh
+          zip=sparxstar-sendgrid-runtime.zip
+          ( cd build && sha256sum "$zip" > "$zip.sha256" )
+          for asset in "$zip" "$zip.sha256"; do
+            mkdir -p "out/$asset.d"
+            cp "build/$asset" "out/$asset.d/$asset"
+            digest="sha256:$(sha256sum "build/$asset" | cut -d' ' -f1)"
+            jq -n --arg asset "$asset" --arg tag "$TAG" --arg sha "$SHA" --arg digest "$digest" \
+              '{asset: $asset, tag: $tag, sha: $sha, digest: $digest}' > "out/$asset.d/provenance.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-asset-sparxstar-sendgrid-runtime.zip
+          path: out/sparxstar-sendgrid-runtime.zip.d/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-asset-sparxstar-sendgrid-runtime.zip.sha256
+          path: out/sparxstar-sendgrid-runtime.zip.sha256.d/
+          if-no-files-found: error
+
+  recovery:
+    needs: [recovery-inputs, package-recovery]
+    if: ${{ !cancelled() && needs.recovery-inputs.result == 'success' && (needs.package-recovery.result == 'success' || needs.package-recovery.result == 'skipped') }}
+    uses: Starisian-Technologies/sparxstar-code-conformance/.github/workflows/semver-release-finalize.yml@v3.0.1
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    with:
+      tag: ${{ inputs.tag }}
+      version: ${{ needs.recovery-inputs.outputs.version }}
+      sha: ${{ inputs.sha }}
+      expected-assets: '["sparxstar-sendgrid-runtime.zip","sparxstar-sendgrid-runtime.zip.sha256"]'
+      expected-images: '[]'
+      expected-packages: '[]'
+      artifact-run-id: ${{ needs.recovery-inputs.outputs.run-id }}
+      app_client_id: ${{ vars.CONTRACT_SYNC_CLIENT_ID }}
+    secrets:
+      app_private_key: ${{ secrets.CONTRACT_SYNC_PRIVATE_KEY }}
